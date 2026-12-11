@@ -25,14 +25,40 @@ type registry struct {
 	keys  [][3]mc.Key
 }
 type usagePoint struct {
-	at       int64
-	up, down uint64
+	at      int64 // minute start
+	last    int64 // latest occupied second, for prompt retirement
+	total   uint64
+	seconds [60]uint64 // exact expiry within each window's boundary minute
 }
 type usage struct {
-	tracking      bool
-	points        []usagePoint
-	overflowUntil int64
-	up, down      uint64
+	tracking  bool
+	retention int64
+	points    []usagePoint
+	up, down  uint64
+}
+
+func (v *usage) configure(quotas []Quota) {
+	v.retention = 0
+	for _, q := range quotas {
+		v.retention = max(v.retention, int64(q.Days)*86400)
+	}
+	v.tracking = v.retention != 0
+	if !v.tracking {
+		v.points = nil
+	}
+}
+
+func (v *usage) prune(now int64) {
+	cutoff := now - v.retention
+	old := 0
+	for old < len(v.points) && v.points[old].last <= cutoff {
+		old++
+	}
+	if old > 0 {
+		copy(v.points, v.points[old:])
+		clear(v.points[len(v.points)-old:])
+		v.points = v.points[:len(v.points)-old]
+	}
 }
 
 const tcpAuthTimeout = 10 * time.Second
@@ -67,6 +93,7 @@ type Server struct {
 	ready             chan struct{}
 	readyOnce         sync.Once
 	startupErr        error
+	runtimeErr        error
 	addresses         []ListenerAddress
 	workers           sync.WaitGroup
 	closeOnce         sync.Once
@@ -108,7 +135,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, pattern: p, registry: g, r: newResources(cfg.Limits, true), usage: map[string]*usage{}, underlays: map[*underlay]bool{}, ready: make(chan struct{}), startupDone: make(chan struct{}), closedDone: make(chan struct{})}
 	for _, u := range g.users {
-		s.usage[u.user.Name] = &usage{tracking: len(u.user.Quotas) > 0}
+		v := &usage{}
+		v.configure(u.user.Quotas)
+		s.usage[u.user.Name] = v
 	}
 	return s, nil
 }
@@ -130,18 +159,52 @@ func (s *Server) SetUsers(users []User) error {
 			s.usage[u.user.Name] = &usage{}
 		}
 		v := s.usage[u.user.Name]
-		v.tracking = len(u.user.Quotas) > 0
-		if !v.tracking {
-			v.points, v.overflowUntil = nil, 0
-		}
+		v.configure(u.user.Quotas)
 	}
 	s.registry = g
 	return nil
 }
+
+// New admissions use the current registry policy only when the authenticated
+// credential still exists. Existing sessions retain their own snapshots.
+func (s *Server) admissionUser(authenticated User) (User, bool, bool) {
+	hash, err := mc.Credential(authenticated.Name, authenticated.Password, authenticated.HashedPassword)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil && s.registry != nil {
+		for _, u := range s.registry.users {
+			if u.user.Name == authenticated.Name && u.hash == hash {
+				return u.user, true, s.draining
+			}
+		}
+	}
+	return User{}, false, s.draining
+}
+
+func (s *Server) listenerFailed(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && !s.draining && s.ctx.Err() == nil && s.runtimeErr == nil {
+		s.runtimeErr = err
+		s.cancel()
+	}
+}
 func (s *Server) discover(nonce, metadata []byte) (cipher.AEAD, mc.Key, User, error) {
+	s.mu.Lock()
+	ctx := s.ctx
+	s.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.discoverContext(ctx, nonce, metadata)
+}
+func (s *Server) discoverContext(ctx context.Context, nonce, metadata []byte) (cipher.AEAD, mc.Key, User, error) {
 	var n mc.Nonce
 	copy(n[:], nonce)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, mc.Key{}, User{}, err
+		}
 		s.mu.Lock()
 		g := s.registry
 		s.mu.Unlock()
@@ -151,6 +214,11 @@ func (s *Server) discover(nonce, metadata []byte) (cipher.AEAD, mc.Key, User, er
 			g.slot = slot
 			g.keys = make([][3]mc.Key, len(g.users))
 			for i, u := range g.users {
+				if err := ctx.Err(); err != nil {
+					g.keys = nil // a later trial must rebuild the incomplete cache
+					g.mu.Unlock()
+					return nil, mc.Key{}, User{}, err
+				}
 				for j := 0; j < 3; j++ {
 					g.keys[i][j] = mc.Derive(u.hash, slot+int64(j-1)*120)
 				}
@@ -163,6 +231,9 @@ func (s *Server) discover(nonce, metadata []byte) (cipher.AEAD, mc.Key, User, er
 				break
 			}
 			for i, u := range g.users {
+				if err := ctx.Err(); err != nil {
+					return nil, mc.Key{}, User{}, err
+				}
 				if mc.MatchesHint(n, u.user.Name) != hint {
 					continue
 				}
@@ -276,6 +347,12 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.readyOnce.Do(func() { close(s.ready) })
 	<-s.ctx.Done()
 	s.Close()
+	s.mu.Lock()
+	runtimeErr := s.runtimeErr
+	s.mu.Unlock()
+	if runtimeErr != nil {
+		return runtimeErr
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -286,6 +363,7 @@ func (s *Server) accept(l net.Listener) {
 	for {
 		c, e := l.Accept()
 		if e != nil {
+			s.listenerFailed(e)
 			return
 		}
 		s.mu.Lock()
@@ -425,6 +503,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return e
 }
 func (s *Server) quotaOK(u User) bool {
+	return s.quotaOKAt(u, time.Now())
+}
+func (s *Server) quotaOKAt(u User, at time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v := s.usage[u.Name]
@@ -434,15 +515,22 @@ func (s *Server) quotaOK(u User) bool {
 	if len(u.Quotas) == 0 {
 		return true
 	}
-	now := time.Now().Unix()
-	if v.overflowUntil > now {
-		return false
-	}
+	now := at.Unix()
+	v.prune(now)
 	for _, q := range u.Quotas {
 		var n uint64
-		for _, p := range v.points {
-			if p.at > now-int64(q.Days)*86400 {
-				n += p.up + p.down
+		cutoff := now - int64(q.Days)*86400
+		for i := range v.points {
+			p := &v.points[i]
+			if p.at > cutoff && p.at+59 <= now {
+				n += p.total
+			} else if p.at+59 > cutoff && p.at <= now {
+				// Only boundary minutes need second-resolution examination.
+				for second, bytes := range p.seconds {
+					if when := p.at + int64(second); when > cutoff && when <= now {
+						n += bytes
+					}
+				}
 			}
 		}
 		if n/(1<<20) > uint64(q.Megabytes) {
@@ -467,22 +555,18 @@ func (s *Server) accountAt(name string, up, down int, at time.Time) {
 		return
 	}
 	now := at.Unix()
-	old := 0
-	for old < len(v.points) && v.points[old].at <= now-3660*86400 {
-		old++
+	v.prune(now)
+	minute := now - (now%60+60)%60
+	i := sort.Search(len(v.points), func(i int) bool { return v.points[i].at >= minute })
+	if i == len(v.points) || v.points[i].at != minute {
+		v.points = append(v.points, usagePoint{})
+		copy(v.points[i+1:], v.points[i:])
+		v.points[i] = usagePoint{at: minute}
 	}
-	if old > 0 {
-		copy(v.points, v.points[old:])
-		v.points = v.points[:len(v.points)-old]
-	}
-	if n := len(v.points); n > 0 && v.points[n-1].at == now {
-		v.points[n-1].up += uint64(up)
-		v.points[n-1].down += uint64(down)
-	} else if n < 4096 {
-		v.points = append(v.points, usagePoint{now, uint64(up), uint64(down)})
-	} else {
-		v.overflowUntil = now + 3660*86400
-	}
+	n := uint64(up) + uint64(down)
+	v.points[i].last = max(v.points[i].last, now)
+	v.points[i].total += n
+	v.points[i].seconds[now-minute] += n
 }
 func (s *Server) Metrics() Metrics {
 	s.mu.Lock()

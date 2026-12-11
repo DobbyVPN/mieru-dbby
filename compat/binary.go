@@ -28,7 +28,7 @@ func msg(name string, s schema, repeat bool) field {
 }
 
 var bindingSchema = schema{1: f("port", "int"), 2: f("protocol", "int"), 3: f("portRange", "string")}
-var quotaSchema = schema{1: f("days", "int"), 2: f("megabytes", "int")}
+var quotaSchema = schema{1: f("days", "int"), 2: f("megabytes", "int64")}
 var userSchema = schema{1: f("name", "string"), 2: f("password", "string"), 3: f("hashedPassword", "string"), 4: msg("quotas", quotaSchema, true), 5: f("allowPrivateIP", "bool"), 6: f("allowLoopbackIP", "bool")}
 var serverSchema = schema{1: f("ipAddress", "string"), 2: f("domainName", "string"), 3: msg("portBindings", bindingSchema, true)}
 var nonceSchema = schema{1: f("type", "int"), 2: f("applyToAllUDPPacket", "bool"), 3: f("minLen", "int"), 4: f("maxLen", "int"), 5: {name: "customHexStrings", kind: "string", repeated: true}}
@@ -126,6 +126,11 @@ func parseBinary(b []byte, s schema, depth int, m map[string]any) (map[string]an
 			value = int32(v)
 		case "bool":
 			value = v != 0
+		case "int64":
+			if v > 1<<63-1 {
+				return nil, errInput
+			}
+			value = int64(v)
 		default:
 			if v > uint64(^uint(0)>>1) {
 				return nil, errInput

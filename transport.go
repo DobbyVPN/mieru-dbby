@@ -177,7 +177,7 @@ type resources struct {
 	sessions     atomic.Int64
 	maxBytes     int64
 	maxSessions  int
-	alloc        mc.Allocator
+	nonces       mc.PacketNonces
 	tcp, udp     *replay.Cache
 	wg           sync.WaitGroup
 	safeFailures atomic.Uint64

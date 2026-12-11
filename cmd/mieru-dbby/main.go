@@ -111,6 +111,9 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		if e = b.WaitReady(ctx); e != nil {
 			return e
 		}
+		errs := make(chan error, 1)
+		go func() { errs <- b.Wait() }()
+		runtimeErr = errs
 		closeAll = func() { b.Close(); c.Close() }
 		graceful = func(ctx context.Context) error {
 			stop := lifecycle.AfterFunc(ctx, func() { c.Close() })
@@ -183,7 +186,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return nil
 	case e = <-runtimeErr:
 		if e == nil {
-			e = errors.New("server stopped unexpectedly")
+			e = errors.New("service stopped unexpectedly")
 		}
 		return e
 	}

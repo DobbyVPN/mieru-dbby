@@ -38,6 +38,7 @@ type Bridge struct {
 	wg             sync.WaitGroup
 	once           sync.Once
 	watchDone      chan struct{}
+	runtimeErr     error
 }
 
 func New(ctx context.Context, c *mieru.Client, o Options) (*Bridge, error) {
@@ -134,10 +135,18 @@ func (b *Bridge) WaitReady(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-b.done:
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.runtimeErr != nil {
+			return b.runtimeErr
+		}
 		return mieru.ErrClosed
 	case <-b.ready:
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		if b.runtimeErr != nil {
+			return b.runtimeErr
+		}
 		if b.closed {
 			return mieru.ErrClosed
 		}
@@ -171,11 +180,26 @@ func (b *Bridge) CloseContext(ctx context.Context) error {
 	}
 	return e
 }
+
+// Wait reports an unexpected listener failure after all bridge workers stop.
+// Caller-requested Close or context cancellation returns nil.
+func (b *Bridge) Wait() error {
+	<-b.done
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.runtimeErr
+}
 func (b *Bridge) serve() {
 	defer b.wg.Done()
 	for {
 		c, e := b.listener.Accept()
 		if e != nil {
+			b.mu.Lock()
+			if !b.closed && b.ctx.Err() == nil {
+				b.runtimeErr = e
+				b.cancel()
+			}
+			b.mu.Unlock()
 			return
 		}
 		b.mu.Lock()

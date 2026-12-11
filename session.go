@@ -59,10 +59,12 @@ type session struct {
 	closeSent, closeAttempted, openSent           bool
 	drainProgress                                 time.Time
 	remoteClose                                   bool
+	remoteCompleting                              bool
 	closeTarget                                   uint32
 	closeStatus                                   byte
 	graceDeadline                                 time.Time
 	rd, wd                                        time.Time
+	handshakeDeadline                             time.Time
 }
 
 func newSession(u *underlay, id uint32, peer net.Addr, key mc.Key, user User) *session {
@@ -167,7 +169,7 @@ func (s *session) Read(b []byte) (int, error) {
 			s.mu.Unlock()
 			return 0, e
 		}
-		ch, d := s.changed, s.rd
+		ch, d := s.changed, earlierDeadline(s.rd, s.handshakeDeadline)
 		s.mu.Unlock()
 		if e := waitChange(ch, d); e != nil {
 			return 0, e
@@ -208,7 +210,6 @@ func (s *session) Write(b []byte) (int, error) {
 		return 0, e
 	}
 	first := !s.opened
-	s.opened = true
 	s.mu.Unlock()
 	sent := 0
 	if first && s.u.server == nil {
@@ -219,6 +220,9 @@ func (s *session) Write(b []byte) (int, error) {
 		if e := s.queue(2, 0, b[:n]); e != nil {
 			return 0, e
 		}
+		s.mu.Lock()
+		s.opened = true
+		s.mu.Unlock()
 		sent = n
 		if sent == len(b) {
 			s.countWrite(sent)
@@ -266,13 +270,18 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 			s.mu.Unlock()
 			return e
 		}
-		if !s.wd.IsZero() && !time.Now().Before(s.wd) {
+		wd := earlierDeadline(s.wd, s.handshakeDeadline)
+		if !wd.IsZero() && !time.Now().Before(wd) {
 			s.mu.Unlock()
 			return os.ErrDeadlineExceeded
 		}
 		charge := 3 * len(b)
 		budget := s.u.r.payloadChanged()
 		if !s.u.udp || len(s.pending) < 1024 && s.inBytes+s.outBytes+charge <= s.u.recvLimit && s.u.r.reserve(charge) {
+			if !s.u.udp {
+				s.mu.Unlock()
+				return s.u.sendNew(s, wire.Metadata{Type: typ, ID: s.id, Fragment: fragment}, b)
+			}
 			m, e := s.next(typ)
 			m.Fragment = fragment
 			if e != nil {
@@ -282,17 +291,13 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 				s.mu.Unlock()
 				return e
 			}
-			if !s.u.udp {
-				s.mu.Unlock()
-				return s.u.send(s, m, b)
-			}
 			s.outBytes += charge
 			s.pending = append(s.pending, &outgoing{m: m, b: append([]byte(nil), b...)})
 			s.signal()
 			s.mu.Unlock()
 			return nil
 		}
-		ch, d := s.changed, s.wd
+		ch, d := s.changed, wd
 		s.mu.Unlock()
 		if e := waitPayloadChange(ch, budget, d); e != nil {
 			return e
@@ -302,6 +307,10 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 
 func (s *session) finalize(e error) {
 	s.mu.Lock()
+	// The remote-completion owner has already captured the terminal result.
+	if s.remoteCompleting {
+		e = s.err
+	}
 	if s.closed {
 		s.mu.Unlock()
 		return
@@ -328,6 +337,10 @@ func (s *session) finalize(e error) {
 }
 func (s *session) discard() {
 	s.mu.Lock()
+	s.discardLocked()
+	s.mu.Unlock()
+}
+func (s *session) discardLocked() {
 	s.u.r.release(s.inBytes)
 	s.inBytes = 0
 	s.buffer = nil
@@ -338,7 +351,7 @@ func (s *session) discard() {
 		s.reorder[seq] = seg
 	}
 	s.releasePermit()
-	s.mu.Unlock()
+	s.signal()
 }
 
 // releasePermit runs under mu; buffered readers and egress workers both own it.
@@ -394,6 +407,11 @@ func (s *session) abort(e error) {
 
 func (s *session) Close() error {
 	s.mu.Lock()
+	// Explicit application close relinquishes inbound ownership. Remote close
+	// alone continues to preserve the readable tail for an open application.
+	if s.u.server == nil {
+		s.discardLocked()
+	}
 	if s.closed || s.closing {
 		s.mu.Unlock()
 		return nil
@@ -464,9 +482,26 @@ func (s *session) closeReply() error {
 	}
 	return e
 }
-func (s *session) finishRemote(e error) {
-	_ = s.closeReply()
-	s.finalize(e)
+
+// claimRemote runs under mu. Readiness, result and response sequence are one
+// transition, shared by receive and output; neither may send before claiming.
+func (s *session) claimRemote(e error) (wire.Metadata, bool) {
+	if s.closed || s.remoteCompleting {
+		return wire.Metadata{}, false
+	}
+	s.remoteCompleting = true
+	s.err = e
+	m, _ := s.next(5)
+	return m, true
+}
+func (s *session) finishRemote(m wire.Metadata, claimed bool) {
+	if !claimed {
+		return
+	}
+	if m.Type == 5 {
+		_ = s.u.send(s, m, nil)
+	}
+	s.finalize(nil)
 }
 
 func (s *session) receive(seg wire.Segment) error {
@@ -477,9 +512,10 @@ func (s *session) receive(seg wire.Segment) error {
 		return wire.ErrProtocol
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.remoteCompleting {
+		closed := s.closed
 		s.mu.Unlock()
-		if s.u.udp && m.Type == 4 {
+		if closed && s.u.udp && m.Type == 4 {
 			_ = s.closeReply()
 		}
 		return nil
@@ -505,12 +541,13 @@ func (s *session) receive(seg wire.Segment) error {
 	}
 	if m.Type == 4 {
 		if !s.u.udp || m.Status == 1 {
-			s.mu.Unlock()
 			var e error
 			if m.Status == 1 {
 				e = ErrCapacity
 			}
-			s.finishRemote(e)
+			reply, claimed := s.claimRemote(e)
+			s.mu.Unlock()
+			s.finishRemote(reply, claimed)
 			return nil
 		}
 		target := max(s.closeTarget, m.Seq)
@@ -527,10 +564,15 @@ func (s *session) receive(seg wire.Segment) error {
 		s.remoteClose, s.closeTarget, s.closeStatus = true, target, m.Status
 		s.moveContiguous(now)
 		ready := s.recv >= s.closeTarget
+		var reply wire.Metadata
+		var claimed bool
+		if ready {
+			reply, claimed = s.claimRemote(nil)
+		}
 		s.signal()
 		s.mu.Unlock()
 		if ready {
-			s.finishRemote(nil)
+			s.finishRemote(reply, claimed)
 		}
 		return nil
 	}
@@ -560,9 +602,14 @@ func (s *session) receive(seg wire.Segment) error {
 		for {
 			if s.closed {
 				s.mu.Unlock()
-				return ErrClosed
+				// This record belongs to a session that closed under receive
+				// backpressure. Its frame is consumed; siblings remain usable.
+				return nil
 			}
 			budget := s.u.r.payloadChanged()
+			if s.discarding {
+				seg.Body = nil
+			}
 			if len(s.incoming) < 4096 && s.inBytes+s.outBytes+len(seg.Body) <= s.u.recvLimit && s.u.r.reserve(len(seg.Body)) {
 				break
 			}
@@ -617,13 +664,18 @@ func (s *session) receive(seg wire.Segment) error {
 	}
 	s.moveContiguous(now)
 	ready := s.remoteClose && s.recv >= s.closeTarget
+	var reply wire.Metadata
+	var claimed bool
+	if ready {
+		reply, claimed = s.claimRemote(nil)
+	}
 	if s.ackDue.IsZero() {
 		s.ackDue = now.Add(time.Millisecond)
 	}
 	s.signal()
 	s.mu.Unlock()
 	if ready {
-		s.finishRemote(nil)
+		s.finishRemote(reply, claimed)
 	}
 	return nil
 }
@@ -724,6 +776,12 @@ func minTime(a, b time.Time) time.Time {
 	}
 	return a
 }
+func earlierDeadline(a, b time.Time) time.Time {
+	if b.IsZero() {
+		return a
+	}
+	return minTime(a, b)
+}
 func heartbeatDelay() time.Duration {
 	v, e := trafficpattern.Uniform(2001)
 	if e != nil {
@@ -740,7 +798,7 @@ func (s *session) output() (time.Time, error) {
 	s.mu.Lock()
 	now := s.clock()
 	next := s.lastRecv.Add(60 * time.Second)
-	if s.closed {
+	if s.closed || s.remoteCompleting {
 		s.mu.Unlock()
 		return next, nil
 	}
@@ -755,12 +813,13 @@ func (s *session) output() (time.Time, error) {
 		blocked := len(s.incoming) >= 4096
 		expired := !now.Before(s.graceDeadline) && !blocked
 		if ready || expired {
-			s.mu.Unlock()
 			var e error
 			if !ready {
 				e = io.ErrUnexpectedEOF
 			}
-			s.finishRemote(e)
+			reply, claimed := s.claimRemote(e)
+			s.mu.Unlock()
+			s.finishRemote(reply, claimed)
 			return next, nil
 		}
 		if !blocked {

@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"errors"
 	mc "github.com/DobbyVPN/mieru-dbby/cipher"
+	"github.com/DobbyVPN/mieru-dbby/internal/lifecycle"
 	"github.com/DobbyVPN/mieru-dbby/internal/wire"
 	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 	"io"
@@ -133,6 +134,12 @@ func (u *underlay) stop() {
 	}
 }
 func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
+	return u.sendFrame(s, m, b, false)
+}
+func (u *underlay) sendNew(s *session, m wire.Metadata, b []byte) error {
+	return u.sendFrame(s, m, b, true)
+}
+func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate bool) error {
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
 	if u.ctx.Err() != nil {
@@ -157,8 +164,12 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 	if m.Type == 4 {
 		s.closeAttempted = true
 	}
-	wd := s.wd
+	wd := earlierDeadline(s.wd, s.handshakeDeadline)
 	s.mu.Unlock()
+	application := m.Type == 2 || m.Type == 6 || m.Type == 7 || m.Type >= 10
+	if !u.udp && application && !wd.IsZero() && !time.Now().Before(wd) {
+		return os.ErrDeadlineExceeded
+	}
 	m.Timestamp = uint32(u.clock().Unix() / 60)
 	m.Length = uint16(len(b))
 	if m.Type >= 10 {
@@ -197,11 +208,8 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 		if u.server != nil {
 			rw = s.nonceRewrite
 		}
-		n, e := mc.Fresh(s.user.Name, rw)
+		n, e := u.r.nonces.Next(s.user.Name, rw)
 		if e != nil {
-			return e
-		}
-		if e = u.r.alloc.Reserve(s.key, n, len(b) > 0, u.legacy); e != nil {
 			return e
 		}
 		a, e := mc.New(s.key[:])
@@ -243,6 +251,23 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 		}
 		return e
 	}
+	// Recheck after preparation, before committing a sequence or advancing the
+	// shared implicit cipher. Controls have their own bounded socket deadline.
+	s.mu.Lock()
+	wd = earlierDeadline(s.wd, s.handshakeDeadline)
+	if application && !wd.IsZero() && !time.Now().Before(wd) {
+		s.mu.Unlock()
+		return os.ErrDeadlineExceeded
+	}
+	if allocate {
+		seq, err := s.next(m.Type)
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		m.Seq = seq.Seq
+	}
+	s.mu.Unlock()
 	if !u.sendCipher.Started {
 		a, e := mc.New(s.key[:])
 		if e != nil {
@@ -261,7 +286,7 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 	}
 	u.sentBytes.Add(uint64(len(v)))
 	deadline := time.Now().Add(10 * time.Second)
-	if !wd.IsZero() && wd.Before(deadline) {
+	if application && !wd.IsZero() && wd.Before(deadline) {
 		deadline = wd
 	}
 	_ = u.conn.SetWriteDeadline(deadline)
@@ -332,6 +357,7 @@ func (u *underlay) run() {
 }
 func (u *underlay) readTCP() {
 	r := io.Reader(timeoutReader{u})
+	var stopAuth func() bool
 	if u.server != nil {
 		head := make([]byte, 72)
 		deadline := u.authDeadline
@@ -339,6 +365,17 @@ func (u *underlay) readTCP() {
 			deadline = time.Now().Add(tcpAuthTimeout)
 		}
 		_ = u.conn.SetReadDeadline(deadline)
+		u.authDeadline = deadline
+		// This budget also covers discovery, the first body, admission and
+		// failure discard. Ordinary read timeouts start only after admission.
+		authCtx, cancelAuth := context.WithDeadline(u.ctx, deadline)
+		stop := lifecycle.AfterFunc(authCtx, func() { u.conn.Close() })
+		stopAuth = func() bool {
+			stopped := stop()
+			cancelAuth()
+			return stopped
+		}
+		defer stopAuth()
 		// Authentication has an absolute budget, even with idle expiry disabled.
 		if _, e := io.ReadFull(u.conn, head); e != nil {
 			return
@@ -348,7 +385,7 @@ func (u *underlay) readTCP() {
 			u.drain()
 			return
 		}
-		a, k, user, e := u.server.discover(head[:24], head[24:])
+		a, k, user, e := u.server.discoverContext(authCtx, head[:24], head[24:])
 		if e != nil {
 			u.r.authFailures.Add(1)
 			u.drain()
@@ -367,7 +404,9 @@ func (u *underlay) readTCP() {
 	}
 	first := true
 	for {
-		_ = u.conn.SetReadDeadline(time.Now().Add(u.readTimeout()))
+		if !first || u.server == nil {
+			_ = u.conn.SetReadDeadline(time.Now().Add(u.readTimeout()))
+		}
 		seg, e := u.recvCipher.Read(r, func(b []byte, initial bool) error {
 			if initial && u.server != nil {
 				return nil
@@ -397,12 +436,23 @@ func (u *underlay) readTCP() {
 		if first && u.server != nil && seg.Meta.Type != 2 {
 			return
 		}
+		if first && u.server != nil && !time.Now().Before(u.authDeadline) {
+			return
+		}
 		first = false
 		u.mu.Lock()
 		u.last = time.Now()
 		u.mu.Unlock()
 		if e = u.dispatch(seg, u.peer, u.key, u.user); e != nil {
 			return
+		}
+		if stopAuth != nil {
+			if !stopAuth() || !time.Now().Before(u.authDeadline) {
+				return
+			}
+			stopAuth = nil
+			u.authDeadline = time.Time{}
+			r = timeoutReader{u}
 		}
 		if u.server != nil && u.handshaking {
 			u.server.mu.Lock()
@@ -430,7 +480,8 @@ func (u *underlay) drain() {
 	if minimum == 0 {
 		return
 	}
-	_ = u.conn.SetReadDeadline(time.Now().Add(d))
+	deadline := earlierDeadline(time.Now().Add(d), u.authDeadline)
+	_ = u.conn.SetReadDeadline(deadline)
 	buf := make([]byte, min(cap, 4096))
 	for total := 0; total < minimum && total < cap; {
 		n, e := u.conn.Read(buf[:min(len(buf), cap-total)])
@@ -456,6 +507,9 @@ func (u *underlay) readUDP() {
 	for {
 		n, peer, e := u.pc.ReadFrom(buf)
 		if e != nil {
+			if u.server != nil {
+				u.server.listenerFailed(e)
+			}
 			return
 		}
 		if n < 72 || n > 1500 {
@@ -542,13 +596,18 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 				return nil
 			}
 		}
-		u.server.mu.Lock()
-		draining := u.server.draining
-		u.server.mu.Unlock()
+		current, authorized, draining := u.server.admissionUser(user)
 		if u.closed || u.ctx.Err() != nil || draining {
 			u.mu.Unlock()
 			return nil
 		}
+		if !authorized {
+			u.mu.Unlock()
+			tmp := newSession(u, m.ID, peer, key, user)
+			defer tmp.cancel()
+			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID}, nil)
+		}
+		user = current
 		if u.admission == nil {
 			u.admission = make(chan struct{}, u.server.cfg.Limits.AcceptBacklog)
 		}

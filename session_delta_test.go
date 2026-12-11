@@ -466,6 +466,8 @@ func TestDeltaOrphanCloseAndBacklog(t *testing.T) {
 	}
 	// Exercise full admission without starting a proxy or creating an orphan.
 	u.server = &Server{cfg: ServerConfig{Limits: Limits{AcceptBacklog: 1}}, usage: map[string]*usage{}}
+	hash, _ := mc.Credential(s.user.Name, s.user.Password, s.user.HashedPassword)
+	u.server.registry = &registry{users: []accountUser{{s.user, hash}}}
 	u.admission = make(chan struct{}, 1)
 	u.admission <- struct{}{}
 	u.dispatch(wire.Segment{Meta: wire.Metadata{Type: 2, ID: 88}}, s.peer, s.key, s.user)
@@ -543,13 +545,13 @@ func TestDeltaCloseUnblocksWriterWithoutSequenceHole(t *testing.T) {
 	}
 }
 
-func TestDeltaLocalClosePreservesReadableBytes(t *testing.T) {
+func TestDeltaApplicationCloseDiscardsReadableBytes(t *testing.T) {
 	s, _, _ := unitUDP(t)
 	receiveOK(t, s, 7, 0, 0, 16, "readable")
 	s.Close()
 	b := make([]byte, 8)
-	if n, e := s.Read(b); n != 8 || e != nil || string(b) != "readable" {
-		t.Fatal(n, e, string(b))
+	if s.inBytes != 0 || s.u.r.bytes.Load() != 0 {
+		t.Fatal("explicit application close retained inbound bytes")
 	}
 	if _, e := s.Read(b); !errors.Is(e, ErrClosed) {
 		t.Fatal("local I/O not released", e)

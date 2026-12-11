@@ -71,8 +71,8 @@ type ClientConfig struct {
 	Transport       Transport       `json:"-" toml:"-"`
 }
 type Quota struct {
-	Days      int `json:"days" toml:"days"`
-	Megabytes int `json:"megabytes" toml:"megabytes"`
+	Days      int   `json:"days" toml:"days"`
+	Megabytes int64 `json:"megabytes" toml:"megabytes"`
 }
 type User struct {
 	Name            string  `json:"name" toml:"name"`

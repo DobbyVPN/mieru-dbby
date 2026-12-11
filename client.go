@@ -341,7 +341,6 @@ func (c *Client) proxy(ctx context.Context, cmd byte, a Addr, deferHandshake boo
 	if deferHandshake {
 		return p, nil
 	}
-	_ = s.SetDeadline(time.Now().Add(c.cfg.Limits.HandshakeTimeout))
 	if _, e = p.Write(nil); e == nil {
 		e = p.handshake()
 	}
@@ -373,7 +372,10 @@ func (p *proxyConn) Write(b []byte) (int, error) {
 		if e := p.ctx.Err(); e != nil {
 			return 0, e
 		}
-		_ = p.session.SetDeadline(time.Now().Add(p.timeout))
+		p.session.mu.Lock()
+		p.session.handshakeDeadline = time.Now().Add(p.timeout)
+		p.session.signal()
+		p.session.mu.Unlock()
 		pre := p.pending
 		p.pending = nil
 		first := min(len(b), 32768-len(pre))
@@ -414,7 +416,11 @@ func (p *proxyConn) handshake() error {
 	if p.stop != nil {
 		p.stop()
 	}
-	return p.session.SetDeadline(time.Time{})
+	p.session.mu.Lock()
+	p.session.handshakeDeadline = time.Time{}
+	p.session.signal()
+	p.session.mu.Unlock()
+	return nil
 }
 
 func (p *proxyConn) Read(b []byte) (int, error) {

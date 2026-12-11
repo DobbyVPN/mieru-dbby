@@ -303,11 +303,9 @@ func TestPolishNoQuotaOverflowAdmission(t *testing.T) {
 		}
 	}
 	v := s.usage[user.Name]
-	if len(v.points) != 0 || v.overflowUntil != 0 || v.up != 4098 || v.down != 8196 {
+	if len(v.points) != 0 || v.up != 4098 || v.down != 8196 {
 		t.Fatalf("no-quota sample retention or broken totals: %+v", v)
 	}
-	// Historical fail-closed state must also be ignored for a no-quota snapshot.
-	v.overflowUntil = time.Now().Add(time.Hour).Unix()
 	if !s.quotaOK(user) {
 		t.Fatal("historical quota overflow locked out no-quota user")
 	}
@@ -315,18 +313,17 @@ func TestPolishNoQuotaOverflowAdmission(t *testing.T) {
 	if e = s.SetUsers([]User{user}); e != nil {
 		t.Fatal(e)
 	}
-	v.overflowUntil = 0
 	for i := 0; i < 4098; i++ {
 		s.accountAt(user.Name, 1, 0, now.Add(time.Duration(i)*time.Second))
 	}
-	if s.quotaOK(user) {
-		t.Fatal("quota overflow no longer fails closed")
+	if !s.quotaOK(user) {
+		t.Fatal("below-quota traffic locked out after 4096 active seconds")
 	}
 	user.Quotas = nil
 	if e = s.SetUsers([]User{user}); e != nil {
 		t.Fatal(e)
 	}
-	if !s.quotaOK(user) || len(v.points) != 0 || v.overflowUntil != 0 {
+	if !s.quotaOK(user) || len(v.points) != 0 {
 		t.Fatal("removing quota did not clear retention/lockout")
 	}
 }

@@ -111,8 +111,8 @@ func fresh(r io.Reader, user string, rewrite func([]byte) error) (Nonce, error) 
 	return n, nil
 }
 
-// Allocator retains every allocated operation nonce. Exhaustion fails closed;
-// it never evicts an entry while a key may still be in use.
+// Allocator checks explicitly supplied nonces in deterministic audits/fixtures.
+// Live UDP traffic uses PacketNonces and does not retain reservation maps.
 type Allocator struct {
 	mu       sync.Mutex
 	used     map[[56]byte]struct{}

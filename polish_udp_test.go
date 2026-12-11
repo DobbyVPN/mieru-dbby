@@ -228,6 +228,8 @@ func TestPolishUDPClosedSessionTombstoneBounds(t *testing.T) {
 	// An open that reaches quota admission gets a close request without starting
 	// workers. This distinguishes deferred opens from expired/unrelated pairs.
 	u.server = &Server{cfg: ServerConfig{Limits: Limits{AcceptBacklog: 1}}}
+	hash, _ := mc.Credential(s.user.Name, s.user.Password, s.user.HashedPassword)
+	u.server.registry = &registry{users: []accountUser{{s.user, hash}}}
 	u.sessions[u.sid(s.id, s.peer)] = s
 	s.finalize(nil)
 	closedAt := *now
@@ -327,8 +329,11 @@ func TestPolishUDPGapRecoveryAndExpiry(t *testing.T) {
 	}
 	t.Run("close retry cap cannot erase a backpressured receive gap", func(t *testing.T) {
 		s, now, p := unitUDP(t)
+		// A server protocol close preserves egress ownership of readable bytes.
+		// Explicit client application Close instead releases that ownership.
+		s.u.server = &Server{usage: map[string]*usage{"": {}}}
 		for seq := 0; seq < 4096; seq++ {
-			receiveOK(t, s, 7, uint32(seq), 0, 16, "x")
+			receiveOK(t, s, 6, uint32(seq), 0, 16, "x")
 		}
 		receiveOK(t, s, 4, 4097, 0, 0, "")
 		s.Close()
@@ -351,9 +356,10 @@ func TestPolishUDPGapRecoveryAndExpiry(t *testing.T) {
 	})
 	t.Run("close response cannot bypass simultaneous receive gap", func(t *testing.T) {
 		s, now, _ := unitUDP(t)
+		s.u.server = &Server{usage: map[string]*usage{"": {}}}
 		s.Close()
 		outputOK(t, s)
-		receiveOK(t, s, 7, 0, 0, 16, "prefix")
+		receiveOK(t, s, 6, 0, 0, 16, "prefix")
 		receiveOK(t, s, 4, 2, 0, 0, "")
 		receiveOK(t, s, 5, 0, 0, 0, "")
 		if s.closed {
