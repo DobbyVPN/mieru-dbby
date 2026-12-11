@@ -18,9 +18,18 @@ import (
 	"time"
 )
 
+const (
+	udpClosedSessionTTL      = 4 * time.Minute
+	udpClosedSessionCapacity = 65536
+)
+
 type sessionID struct {
 	id   uint32
 	peer string
+}
+type closedSession struct {
+	id      sessionID
+	expires time.Time
 }
 type underlay struct {
 	upstreamIP               net.IP
@@ -45,6 +54,8 @@ type underlay struct {
 	mu                       sync.Mutex
 	writeMu                  sync.Mutex
 	sessions                 map[sessionID]*session
+	closedSessions           map[sessionID]struct{}
+	closedSessionOrder       []closedSession
 	closed                   bool
 	handshaking              bool
 	admission                chan struct{}
@@ -72,10 +83,32 @@ func (u *underlay) localAddr() net.Addr {
 }
 func (u *underlay) remove(s *session) {
 	u.mu.Lock()
-	delete(u.sessions, u.sid(s.id, s.peer))
+	id := u.sid(s.id, s.peer)
+	if u.sessions[id] == s {
+		delete(u.sessions, id)
+		if u.udp && u.server != nil {
+			now := u.clock()
+			u.pruneClosedSessions(now)
+			if u.closedSessions == nil {
+				u.closedSessions = make(map[sessionID]struct{})
+			}
+			u.closedSessions[id] = struct{}{}
+			u.closedSessionOrder = append(u.closedSessionOrder, closedSession{id, now.Add(udpClosedSessionTTL)})
+		}
+	}
 	u.last = time.Now()
 	u.mu.Unlock()
 }
+
+// pruneClosedSessions runs under mu. Closures are ordered by the monotonic clock.
+func (u *underlay) pruneClosedSessions(now time.Time) {
+	for len(u.closedSessionOrder) > 0 && !now.Before(u.closedSessionOrder[0].expires) {
+		delete(u.closedSessions, u.closedSessionOrder[0].id)
+		u.closedSessionOrder[0] = closedSession{}
+		u.closedSessionOrder = u.closedSessionOrder[1:]
+	}
+}
+
 func (u *underlay) stop() {
 	u.mu.Lock()
 	if u.closed {
@@ -492,12 +525,23 @@ func (u *underlay) readUDP() {
 func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user User) error {
 	m := seg.Meta
 	u.mu.Lock()
-	s := u.sessions[u.sid(m.ID, peer)]
+	id := u.sid(m.ID, peer)
+	s := u.sessions[id]
 	if s != nil && (s.key != key || s.user.Name != user.Name) {
 		u.mu.Unlock()
 		return wire.ErrProtocol
 	}
 	if s == nil && m.Type == 2 && u.server != nil {
+		if u.udp {
+			u.pruneClosedSessions(u.clock())
+			_, closed := u.closedSessions[id]
+			// Reserve a tombstone slot for every live session. At capacity, defer
+			// new opens rather than evicting closures before their full TTL.
+			if closed || len(u.closedSessions)+len(u.sessions) >= udpClosedSessionCapacity {
+				u.mu.Unlock()
+				return nil
+			}
+		}
 		u.server.mu.Lock()
 		draining := u.server.draining
 		u.server.mu.Unlock()
@@ -544,7 +588,7 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 		u.r.track(s)
 		s.opened = true
 		s.established = true
-		u.sessions[u.sid(m.ID, peer)] = s
+		u.sessions[id] = s
 		u.mu.Unlock()
 		if e := s.receive(seg); e != nil {
 			s.abort(e)

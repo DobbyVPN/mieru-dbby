@@ -115,6 +115,168 @@ func TestPolishUDPReplaySourceOwnership(t *testing.T) {
 	}
 }
 
+func TestPolishUDPClosedSessionOpenReplay(t *testing.T) {
+	var dials atomic.Int32
+	var peersMu sync.Mutex
+	var peers []net.Conn
+	s := polishServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "udp"}}, Limits: Limits{ReplayCapacity: ptr(0)}, Transport: Transport{
+		PacketListen: func(ctx context.Context, n, a string) (net.PacketConn, error) {
+			return (&net.ListenConfig{}).ListenPacket(ctx, n, "127.0.0.1:0")
+		},
+		EgressDialer: func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			a, b := net.Pipe()
+			peersMu.Lock()
+			peers = append(peers, b)
+			peersMu.Unlock()
+			return a, nil
+		},
+	}})
+	defer func() {
+		s.Close()
+		peersMu.Lock()
+		defer peersMu.Unlock()
+		for _, p := range peers {
+			p.Close()
+		}
+	}()
+	dst, e := net.ResolveUDPAddr("udp", s.Listeners()[0].Address)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pc, e := net.ListenPacket("udp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer pc.Close()
+	h, _ := mc.Credential("alice", "test-only", "")
+	key := mc.Derive(h, mc.Slot(time.Now()))
+	aead, _ := mc.New(key[:])
+	makePacket := func(m wire.Metadata, body []byte) []byte {
+		t.Helper()
+		n, e := mc.Fresh("alice", nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		m.Length = uint16(len(body))
+		m.Timestamp = uint32(time.Now().Unix() / 60)
+		v, e := wire.Datagram(aead, n, m, body, nil, nil, false, 0)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return v
+	}
+	write := func(v []byte) {
+		t.Helper()
+		if _, e := pc.WriteTo(v, dst); e != nil {
+			t.Fatal(e)
+		}
+	}
+	waitReply := func(typ byte, id uint32) wire.Segment {
+		t.Helper()
+		pc.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1501)
+		for {
+			n, _, e := pc.ReadFrom(buf)
+			if e != nil {
+				t.Fatal(e)
+			}
+			seg, e := wire.OpenDatagram(aead, buf[:n], false)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if seg.Meta.Type == typ && seg.Meta.ID == id {
+				return seg
+			}
+		}
+	}
+	req, _ := socks.Request(1, Addr{Host: "127.0.0.1", Port: 80})
+	captured := makePacket(wire.Metadata{Type: 2, ID: 101}, req)
+	write(captured)
+	waitReply(3, 101)
+	polishWait(t, func() bool { return dials.Load() == 1 })
+	write(makePacket(wire.Metadata{Type: 4, ID: 101, Seq: 1, Ack: 2}, nil))
+	waitReply(5, 101)
+	polishWait(t, func() bool { return s.Metrics().Sessions == 0 })
+
+	// Protection must survive both an exact replay and a retry with a fresh nonce,
+	// even when the nonce replay cache is disabled.
+	for i, replay := range [][]byte{captured, makePacket(wire.Metadata{Type: 2, ID: 101}, req)} {
+		write(replay)
+		markerID := uint32(202 + i)
+		write(makePacket(wire.Metadata{Type: 4, ID: markerID}, nil))
+		waitReply(5, markerID) // The listener has processed the preceding replay.
+		if got := s.Metrics(); got.Sessions != 0 || dials.Load() != 1 {
+			t.Fatalf("closed session re-admitted on replay %d: metrics=%+v dials=%d", i, got, dials.Load())
+		}
+		write(makePacket(wire.Metadata{Type: 4, ID: 101, Seq: 1}, nil))
+		reply := waitReply(5, 101)
+		if reply.Meta.Seq != 0 || reply.Meta.Status != 0 || len(reply.Body) != 0 {
+			t.Fatal("tombstone changed orphan close response", reply)
+		}
+	}
+	// A new session from the same source must still reach the destination.
+	write(makePacket(wire.Metadata{Type: 2, ID: 102}, req))
+	waitReply(3, 102)
+	polishWait(t, func() bool { return dials.Load() == 2 })
+}
+
+func TestPolishUDPClosedSessionTombstoneBounds(t *testing.T) {
+	s, now, p := unitUDP(t)
+	u := s.u
+	delete(u.sessions, u.sid(s.id, s.peer))
+	// An open that reaches quota admission gets a close request without starting
+	// workers. This distinguishes deferred opens from expired/unrelated pairs.
+	u.server = &Server{cfg: ServerConfig{Limits: Limits{AcceptBacklog: 1}}}
+	u.sessions[u.sid(s.id, s.peer)] = s
+	s.finalize(nil)
+	closedAt := *now
+	open := func(id uint32, peer net.Addr) {
+		t.Helper()
+		if e := u.dispatch(wire.Segment{Meta: wire.Metadata{Type: 2, ID: id}}, peer, s.key, s.user); e != nil {
+			t.Fatal(e)
+		}
+	}
+	open(s.id, s.peer)
+	if len(p.packets) != 0 {
+		t.Fatal("closed pair reached admission")
+	}
+	otherPeer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1235}
+	open(s.id, otherPeer)
+	open(s.id+1, s.peer)
+	if len(p.packets) != 2 || countType(p, 4) != 2 {
+		t.Fatal("tombstone blocked an unrelated peer or session ID")
+	}
+	p.packets = nil
+
+	for id := uint32(2); id < udpClosedSessionCapacity; id++ {
+		closed := &session{id: id, peer: s.peer}
+		u.sessions[u.sid(id, s.peer)] = closed
+		u.remove(closed)
+	}
+	live := &session{id: udpClosedSessionCapacity, peer: s.peer}
+	u.sessions[u.sid(live.id, live.peer)] = live
+	open(live.id+1, s.peer)
+	if len(p.packets) != 0 || len(u.closedSessions) != udpClosedSessionCapacity-1 || len(u.sessions) != 1 {
+		t.Fatal("admission failed to reserve space for a live session's tombstone")
+	}
+	u.remove(live)
+	open(live.id+1, s.peer)
+	if len(p.packets) != 0 || len(u.closedSessions) != udpClosedSessionCapacity || len(u.closedSessionOrder) != udpClosedSessionCapacity || len(u.sessions) != 0 {
+		t.Fatal("closed-session cache exceeded its bound or admitted an open at capacity")
+	}
+	*now = closedAt.Add(4*time.Minute - time.Nanosecond)
+	open(s.id, s.peer)
+	if len(p.packets) != 0 || len(u.closedSessions) != udpClosedSessionCapacity {
+		t.Fatal("tombstones expired or were evicted before four minutes")
+	}
+	*now = closedAt.Add(4 * time.Minute)
+	open(s.id, s.peer)
+	if len(p.packets) != 1 || p.packets[0].segment.Meta.Type != 4 || p.packets[0].segment.Meta.Status != 1 || len(u.closedSessions) != 0 || len(u.closedSessionOrder) != 0 {
+		t.Fatal("expired tombstones did not release admission capacity")
+	}
+}
+
 func TestPolishUDPGapRecoveryAndExpiry(t *testing.T) {
 	for _, recoverGap := range []bool{true, false} {
 		name := "expires"
