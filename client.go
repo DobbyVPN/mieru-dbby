@@ -23,6 +23,9 @@ type binding struct {
 	host, network string
 	port          int
 }
+
+const maxUpstreamIPs = 1024
+
 type Client struct {
 	cfg         ClientConfig
 	pattern     trafficpattern.Pattern
@@ -96,7 +99,7 @@ func (c *Client) UpstreamIPsContext(ctx context.Context) ([]net.IP, error) {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
-	c.ips = ips
+	c.cacheIPs(ips, true)
 	c.mu.Unlock()
 	return c.UpstreamIPs(), nil
 }
@@ -182,6 +185,7 @@ retry:
 			return nil, ErrClosed
 		}
 		c.underlays = append(c.underlays, u)
+		c.cacheIPs(map[string]net.IP{u.upstreamIP.String(): u.upstreamIP}, false)
 		if !c.maintenance {
 			c.maintenance = true
 			c.workers.Add(1)
@@ -266,14 +270,42 @@ func (c *Client) connect(ctx context.Context) (*underlay, error) {
 			}
 		}
 		if last == nil {
+			u.upstreamIP = append(net.IP(nil), ip...)
 			c.mu.Lock()
-			c.ips[ip.String()] = append(net.IP(nil), ip...)
+			c.cacheIPs(map[string]net.IP{ip.String(): ip}, false)
 			c.mu.Unlock()
 			return u, nil
 		}
 		u.stop()
 	}
 	return nil, last
+}
+
+// cacheIPs holds mu and pins every live underlay before adding DNS/cache entries.
+// MaxUnderlays is at most 512, leaving room within the 1024-address bound.
+func (c *Client) cacheIPs(fresh map[string]net.IP, refresh bool) {
+	ips := make(map[string]net.IP)
+	add := func(ip net.IP) {
+		if ip.To16() != nil && len(ips) < maxUpstreamIPs {
+			ips[ip.String()] = append(net.IP(nil), ip...)
+		}
+	}
+	for _, u := range c.underlays {
+		u.mu.Lock()
+		if !u.closed {
+			add(u.upstreamIP)
+		}
+		u.mu.Unlock()
+	}
+	for _, ip := range fresh {
+		add(ip)
+	}
+	if !refresh {
+		for _, ip := range c.ips {
+			add(ip)
+		}
+	}
+	c.ips = ips
 }
 func (c *Client) Dial(ctx context.Context, network, address string) (net.Conn, error) {
 	if network != "tcp" {

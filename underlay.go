@@ -23,6 +23,8 @@ type sessionID struct {
 	peer string
 }
 type underlay struct {
+	upstreamIP               net.IP
+	authDeadline             time.Time
 	nonceRewrite             func([]byte) error
 	ctx                      context.Context
 	cancel                   context.CancelFunc
@@ -187,6 +189,10 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 			o.last = sentAt
 		}
 		s.heartbeat = sentAt.Add(s.idleInterval)
+		// Publish close before WriteTo: a fast response can race its return.
+		if m.Type == 4 {
+			s.closeSent = true
+		}
 		s.mu.Unlock()
 		nbytes, e := u.pc.WriteTo(v, s.peer)
 		u.sentBytes.Add(uint64(nbytes))
@@ -295,8 +301,13 @@ func (u *underlay) readTCP() {
 	r := io.Reader(timeoutReader{u})
 	if u.server != nil {
 		head := make([]byte, 72)
-		_ = u.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-		if _, e := io.ReadFull(r, head); e != nil {
+		deadline := u.authDeadline
+		if deadline.IsZero() {
+			deadline = time.Now().Add(tcpAuthTimeout)
+		}
+		_ = u.conn.SetReadDeadline(deadline)
+		// Authentication has an absolute budget, even with idle expiry disabled.
+		if _, e := io.ReadFull(u.conn, head); e != nil {
 			return
 		}
 		if u.r.tcp.Check(head, "", time.Now()) {
@@ -422,7 +433,6 @@ func (u *underlay) readUDP() {
 			continue
 		}
 		packet := buf[:n]
-		dup := u.r.udp.Check(packet, peer.String(), time.Now())
 		var seg wire.Segment
 		var key mc.Key
 		var user User
@@ -466,14 +476,14 @@ func (u *underlay) readUDP() {
 			}
 			continue
 		}
-		if dup {
-			u.r.replays.Add(1)
-			continue
-		}
 		if !wire.Fresh(seg.Meta.Timestamp, time.Now()) {
 			continue
 		}
 		if u.server != nil && !wire.ClientType(seg.Meta.Type) {
+			continue
+		}
+		if u.r.udp.Check(packet[:16], peer.String(), time.Now()) {
+			u.r.replays.Add(1)
 			continue
 		}
 		_ = u.dispatch(seg, peer, key, user)
@@ -520,9 +530,17 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 			u.r.sessions.Add(-1)
 			u.mu.Unlock()
 			tmp := newSession(u, m.ID, peer, key, user)
+			defer tmp.cancel()
 			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Status: 1}, nil)
 		}
 		s = newSession(u, m.ID, peer, key, user)
+		s.proxyActive = true
+		defer func() {
+			if !handedOff {
+				s.discard()
+				s.proxyDone()
+			}
+		}()
 		u.r.track(s)
 		s.opened = true
 		s.established = true
@@ -556,10 +574,12 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 	if s == nil {
 		if u.udp && m.Type == 4 {
 			tmp := newSession(u, m.ID, peer, key, user)
+			defer tmp.cancel()
 			return u.send(tmp, wire.Metadata{Type: 5, ID: m.ID}, nil)
 		}
 		if m.Type >= 6 {
 			tmp := newSession(u, m.ID, peer, key, user)
+			defer tmp.cancel()
 			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Seq: m.Ack}, nil)
 		}
 		return nil

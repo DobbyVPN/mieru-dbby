@@ -2,6 +2,7 @@ package mierudbby
 
 import (
 	"context"
+	"fmt"
 	mc "github.com/DobbyVPN/mieru-dbby/cipher"
 	"github.com/DobbyVPN/mieru-dbby/internal/wire"
 	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
@@ -21,6 +22,9 @@ type outgoing struct {
 	attempts, dups int
 }
 type session struct {
+	ctx                                           context.Context
+	cancel                                        context.CancelFunc
+	proxyActive                                   bool
 	nonceRewrite                                  func([]byte) error
 	u                                             *underlay
 	id                                            uint32
@@ -64,7 +68,8 @@ type session struct {
 func newSession(u *underlay, id uint32, peer net.Addr, key mc.Key, user User) *session {
 	idle := heartbeatDelay()
 	now := u.clock()
-	return &session{idleInterval: idle, u: u, id: id, peer: peer, key: key, user: user, changed: make(chan struct{}), nonceRewrite: u.pattern.NonceRewriter(), wake: make(chan struct{}, 1), done: make(chan struct{}), reorder: map[uint32]wire.Segment{}, out: map[uint32]*outgoing{}, peerWindow: 16, cwnd: 16, slow: true, lastRecv: now, heartbeat: now.Add(idle), clock: u.clock}
+	ctx, cancel := context.WithCancel(u.ctx)
+	return &session{ctx: ctx, cancel: cancel, idleInterval: idle, u: u, id: id, peer: peer, key: key, user: user, changed: make(chan struct{}), nonceRewrite: u.pattern.NonceRewriter(), wake: make(chan struct{}, 1), done: make(chan struct{}), reorder: map[uint32]wire.Segment{}, out: map[uint32]*outgoing{}, peerWindow: 16, cwnd: 16, slow: true, lastRecv: now, heartbeat: now.Add(idle), clock: u.clock}
 }
 func (s *session) signal() {
 	close(s.changed)
@@ -99,8 +104,14 @@ func (s *session) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 func waitChange(ch <-chan struct{}, d time.Time) error {
+	return waitPayloadChange(ch, nil, d)
+}
+func waitPayloadChange(ch, budget <-chan struct{}, d time.Time) error {
 	if d.IsZero() {
-		<-ch
+		select {
+		case <-ch:
+		case <-budget:
+		}
 		return nil
 	}
 	left := time.Until(d)
@@ -111,6 +122,8 @@ func waitChange(ch <-chan struct{}, d time.Time) error {
 	defer t.Stop()
 	select {
 	case <-ch:
+		return nil
+	case <-budget:
 		return nil
 	case <-t.C:
 		return os.ErrDeadlineExceeded
@@ -134,9 +147,7 @@ func (s *session) Read(b []byte) (int, error) {
 				s.buffer = nil
 			}
 			s.inBytes -= n
-			if s.closed && s.inBytes == 0 {
-				s.u.r.releaseSession(s)
-			}
+			s.releasePermit()
 			s.u.r.release(n)
 			if s.u.server != nil {
 				s.u.server.account(s.user.Name, n, 0)
@@ -192,8 +203,9 @@ func (s *session) Write(b []byte) (int, error) {
 	}
 	s.mu.Lock()
 	if s.closed || s.closing {
+		e := s.writeError()
 		s.mu.Unlock()
-		return 0, ErrClosed
+		return 0, e
 	}
 	first := !s.opened
 	s.opened = true
@@ -250,14 +262,16 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 	for {
 		s.mu.Lock()
 		if s.closed || s.closing {
+			e := s.writeError()
 			s.mu.Unlock()
-			return ErrClosed
+			return e
 		}
 		if !s.wd.IsZero() && !time.Now().Before(s.wd) {
 			s.mu.Unlock()
 			return os.ErrDeadlineExceeded
 		}
 		charge := 3 * len(b)
+		budget := s.u.r.payloadChanged()
 		if !s.u.udp || len(s.pending) < 1024 && s.inBytes+s.outBytes+charge <= s.u.recvLimit && s.u.r.reserve(charge) {
 			m, e := s.next(typ)
 			m.Fragment = fragment
@@ -280,7 +294,7 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 		}
 		ch, d := s.changed, s.wd
 		s.mu.Unlock()
-		if e := waitChange(ch, d); e != nil {
+		if e := waitPayloadChange(ch, budget, d); e != nil {
 			return e
 		}
 	}
@@ -294,6 +308,7 @@ func (s *session) finalize(e error) {
 	}
 	s.closed = true
 	s.err = e
+	s.cancel()
 	s.u.r.release(s.outBytes)
 	s.outBytes = 0
 	s.pending = nil
@@ -308,9 +323,7 @@ func (s *session) finalize(e error) {
 	s.mu.Unlock()
 	s.u.remove(s)
 	s.mu.Lock()
-	if s.inBytes == 0 {
-		s.u.r.releaseSession(s)
-	}
+	s.releasePermit()
 	s.mu.Unlock()
 }
 func (s *session) discard() {
@@ -324,10 +337,27 @@ func (s *session) discard() {
 		seg.Body = nil
 		s.reorder[seq] = seg
 	}
-	if s.closed {
+	s.releasePermit()
+	s.mu.Unlock()
+}
+
+// releasePermit runs under mu; buffered readers and egress workers both own it.
+func (s *session) releasePermit() {
+	if s.closed && s.inBytes == 0 && !s.proxyActive {
 		s.u.r.releaseSession(s)
 	}
+}
+func (s *session) proxyDone() {
+	s.mu.Lock()
+	s.proxyActive = false
+	s.releasePermit()
 	s.mu.Unlock()
+}
+func (s *session) writeError() error {
+	if s.err != nil {
+		return s.err
+	}
+	return ErrClosed
 }
 
 // abort sends at most one close, using the sequence already reserved by Close.
@@ -369,6 +399,7 @@ func (s *session) Close() error {
 		return nil
 	}
 	s.closing = true
+	s.cancel()
 	s.drainProgress = s.clock()
 	s.signal()
 	s.mu.Unlock()
@@ -460,8 +491,14 @@ func (s *session) receive(seg wire.Segment) error {
 	}
 	if m.Type == 5 {
 		valid := !s.u.udp || s.closeSent
+		// A response acknowledges our close; it cannot erase a remote tail gap.
+		pendingGap := valid && s.remoteClose && s.recv < s.closeTarget
+		if pendingGap && s.closeRequest != nil {
+			delete(s.out, s.closeRequest.m.Seq)
+			s.signal()
+		}
 		s.mu.Unlock()
-		if valid {
+		if valid && !pendingGap {
 			s.finalize(nil)
 		}
 		return nil
@@ -525,6 +562,7 @@ func (s *session) receive(seg wire.Segment) error {
 				s.mu.Unlock()
 				return ErrClosed
 			}
+			budget := s.u.r.payloadChanged()
 			if len(s.incoming) < 4096 && s.inBytes+s.outBytes+len(seg.Body) <= s.u.recvLimit && s.u.r.reserve(len(seg.Body)) {
 				break
 			}
@@ -532,6 +570,7 @@ func (s *session) receive(seg wire.Segment) error {
 			s.mu.Unlock()
 			select {
 			case <-ch:
+			case <-budget:
 			case <-s.u.ctx.Done():
 				return ErrClosed
 			}
@@ -740,12 +779,16 @@ func (s *session) output() (time.Time, error) {
 		deadline := o.last.Add(s.rto(o.attempts))
 		if o.m.Type != 4 && o.attempts >= 20 {
 			s.mu.Unlock()
-			return next, context.DeadlineExceeded
+			return next, fmt.Errorf("UDP transmit retries exhausted after %d sends: %w", o.attempts, context.DeadlineExceeded)
 		}
 		due := !now.Before(deadline)
 		fast := o.dups >= 3 && o.attempts == 1 && o.m.Type != 4
 		if due || fast {
 			if o.m.Type == 4 && o.attempts >= 3 {
+				delete(s.out, k)
+				if s.remoteClose && s.recv < s.closeTarget {
+					continue
+				}
 				s.mu.Unlock()
 				s.finalize(nil)
 				return next, nil

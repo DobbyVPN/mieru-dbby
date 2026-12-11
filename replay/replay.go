@@ -44,9 +44,12 @@ func (c *Cache) Check(block []byte, tag string, now time.Time) bool {
 	if t, ok := c.current[k]; ok {
 		return t == "" || tag == "" || t != tag
 	}
-	c.current[k] = tag
 	if t, ok := c.previous[k]; ok {
+		// Keep the original owner when promoting a previous-generation entry.
+		// A rejected source must not become the owner of subsequent retries.
+		c.current[k] = t
 		return t == "" || tag == "" || t != tag
 	}
+	c.current[k] = tag
 	return false
 }

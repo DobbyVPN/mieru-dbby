@@ -290,10 +290,15 @@ func (b *Bridge) handle(c net.Conn) {
 			return
 		}
 		done := make(chan struct{})
-		go func() { defer close(done); _, _ = io.Copy(out, c); out.Close(); c.Close() }()
-		_, _ = io.Copy(c, out)
+		go func() {
+			defer close(done)
+			_, err := io.Copy(out, c)
+			closeStream(c, err)
+			out.Close()
+		}()
+		_, err := io.Copy(c, out)
+		closeStream(c, err)
 		out.Close()
-		c.Close()
 		<-done
 	case 3:
 		b.associate(ctx, c)
@@ -301,6 +306,17 @@ func (b *Bridge) handle(c net.Conn) {
 		_ = reply(c, 7, mieru.Addr{Host: "0.0.0.0"})
 	}
 }
+
+// closeStream makes a failed tunnel visible to local TCP readers as an error.
+func closeStream(c net.Conn, err error) {
+	if err != nil {
+		if tcp, ok := c.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0)
+		}
+	}
+	_ = c.Close()
+}
+
 func (b *Bridge) associate(ctx context.Context, c net.Conn) {
 	hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
 	remote, e := b.client.ListenPacketWithOptions(hctx, mieru.PacketOptions{AllowDomainAddresses: true})

@@ -98,12 +98,11 @@ func (s *Server) reply(c net.Conn, code byte, a Addr) error {
 	return e
 }
 func (s *Server) proxy(c *session) {
+	defer c.proxyDone()
 	defer c.discard()
 	defer c.Close()
-	ctx, cancel := context.WithCancel(c.u.ctx)
+	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
-	stop := lifecycle.AfterFunc(ctx, func() { c.abort(ErrClosed) })
-	defer stop()
 	c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	cmd, dst, e := socks.ReadRequest(c)
 	if e != nil {
@@ -146,7 +145,21 @@ func (s *Server) connectProxy(ctx context.Context, c *session, dst Addr) {
 		return
 	}
 	defer out.Close()
-	stop := lifecycle.AfterFunc(ctx, func() { out.Close() })
+	stopUnderlay := lifecycle.AfterFunc(c.u.ctx, func() { out.Close() })
+	defer stopUnderlay()
+	stop := lifecycle.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		drain := c.closed && c.err == nil && !c.closing
+		c.mu.Unlock()
+		if drain {
+			// Stop reverse intake immediately, but allow the readable tail to
+			// reach egress. A blocked destination still has a finite drain budget.
+			out.SetReadDeadline(time.Now())
+			out.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		} else {
+			out.Close()
+		}
+	})
 	defer stop()
 	a, e := socks.ParseAddr(out.LocalAddr().String())
 	if e != nil {
@@ -158,8 +171,13 @@ func (s *Server) connectProxy(ctx context.Context, c *session, dst Addr) {
 	done := make(chan struct{})
 	go func() { defer close(done); _, _ = io.Copy(out, c); out.Close() }()
 	_, _ = io.Copy(c, out)
-	out.Close()
-	c.Close()
+	c.mu.Lock()
+	drain := c.closed && c.err == nil && !c.closing
+	c.mu.Unlock()
+	if !drain {
+		out.Close()
+		c.Close()
+	}
 	<-done
 }
 func (s *Server) udpProxy(ctx context.Context, c *session) {

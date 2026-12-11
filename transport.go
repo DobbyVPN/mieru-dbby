@@ -170,6 +170,8 @@ func packetDial(ctx context.Context, t Transport, n, a string) (net.PacketConn, 
 
 // resources accounts payload ownership before allocating retained buffers.
 type resources struct {
+	budgetMu     sync.Mutex
+	budgetChange chan struct{}
 	all          sync.Map
 	bytes        atomic.Int64
 	sessions     atomic.Int64
@@ -195,7 +197,7 @@ func newResources(l Limits, server bool) *resources {
 	if l.ReplayCapacity != nil {
 		cap = *l.ReplayCapacity
 	}
-	return &resources{maxBytes: budget, maxSessions: maxS, tcp: replay.New(cap), udp: replay.New(cap)}
+	return &resources{budgetChange: make(chan struct{}), maxBytes: budget, maxSessions: maxS, tcp: replay.New(cap), udp: replay.New(cap)}
 }
 func (r *resources) reserve(n int) bool {
 	for {
@@ -208,7 +210,21 @@ func (r *resources) reserve(n int) bool {
 		}
 	}
 }
-func (r *resources) release(n int) { r.bytes.Add(-int64(n)) }
+func (r *resources) payloadChanged() <-chan struct{} {
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	return r.budgetChange
+}
+func (r *resources) release(n int) {
+	if n == 0 {
+		return
+	}
+	r.bytes.Add(-int64(n))
+	r.budgetMu.Lock()
+	close(r.budgetChange)
+	r.budgetChange = make(chan struct{})
+	r.budgetMu.Unlock()
+}
 func (r *resources) admit() bool {
 	for {
 		v := r.sessions.Load()

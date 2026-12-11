@@ -29,10 +29,14 @@ type usagePoint struct {
 	up, down uint64
 }
 type usage struct {
+	tracking      bool
 	points        []usagePoint
 	overflowUntil int64
 	up, down      uint64
 }
+
+const tcpAuthTimeout = 10 * time.Second
+
 type ListenerAddress struct {
 	Network string `json:"network"`
 	Address string `json:"address"`
@@ -104,7 +108,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, pattern: p, registry: g, r: newResources(cfg.Limits, true), usage: map[string]*usage{}, underlays: map[*underlay]bool{}, ready: make(chan struct{}), startupDone: make(chan struct{}), closedDone: make(chan struct{})}
 	for _, u := range g.users {
-		s.usage[u.user.Name] = &usage{}
+		s.usage[u.user.Name] = &usage{tracking: len(u.user.Quotas) > 0}
 	}
 	return s, nil
 }
@@ -124,6 +128,11 @@ func (s *Server) SetUsers(users []User) error {
 	for _, u := range g.users {
 		if s.usage[u.user.Name] == nil {
 			s.usage[u.user.Name] = &usage{}
+		}
+		v := s.usage[u.user.Name]
+		v.tracking = len(u.user.Quotas) > 0
+		if !v.tracking {
+			v.points, v.overflowUntil = nil, 0
 		}
 	}
 	s.registry = g
@@ -296,6 +305,7 @@ func (s *Server) accept(l net.Listener) {
 		u.peer = c.RemoteAddr()
 		u.server = s
 		u.handshaking = true
+		u.authDeadline = time.Now().Add(tcpAuthTimeout)
 		s.pendingHandshakes++
 		s.underlays[u] = true
 		s.workers.Add(1)
@@ -421,6 +431,9 @@ func (s *Server) quotaOK(u User) bool {
 	if v == nil {
 		return false
 	}
+	if len(u.Quotas) == 0 {
+		return true
+	}
 	now := time.Now().Unix()
 	if v.overflowUntil > now {
 		return false
@@ -439,6 +452,9 @@ func (s *Server) quotaOK(u User) bool {
 	return true
 }
 func (s *Server) account(name string, up, down int) {
+	s.accountAt(name, up, down, time.Now())
+}
+func (s *Server) accountAt(name string, up, down int, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v := s.usage[name]
@@ -447,7 +463,10 @@ func (s *Server) account(name string, up, down int) {
 	}
 	v.up += uint64(up)
 	v.down += uint64(down)
-	now := time.Now().Unix()
+	if !v.tracking {
+		return
+	}
+	now := at.Unix()
 	old := 0
 	for old < len(v.points) && v.points[old].at <= now-3660*86400 {
 		old++
