@@ -27,6 +27,62 @@ The fixtures use synthetic credentials; replace them for deployment. The example
 
 The CLI prints one readiness line, such as `MIERU_DBBY_READY {"version":1,"role":"client","socksAddress":"127.0.0.1:1080"}`. Server readiness lists all bound listeners. Readiness means local listeners are servicing input; verify upstream health by exchanging nonempty destination-confirmed challenge and response bytes. Ready files are owner-only, published atomically, never overwrite an existing artifact, and are removed only while still owned by the process. `-shutdown-timeout 10s` bounds signal shutdown.
 
+## Releases & Docker
+
+Download prebuilt binaries from [GitHub Releases](https://github.com/DobbyVPN/mieru-dbby/releases).
+Archives include the executable, license, README and example configurations for Linux
+amd64, arm64, 386 and ARMv7, macOS amd64 and arm64, and Windows amd64.
+Verify downloaded archives against `SHA256SUMS.txt`:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS.txt
+mieru-dbby version
+# -version and --version also print the version, commit and build date.
+```
+
+Docker images are available for Linux amd64, arm64, and ARMv7.
+
+```sh
+docker pull ghcr.io/dobbyvpn/mieru-dbby:latest
+```
+
+Create `server.json` from `examples/server.json`. Replace the demonstration
+credentials, review destination permissions, and set `server.listenAddress` to
+`0.0.0.0` for Docker port forwarding. The container runs as UID/GID `65532:65532`;
+ensure it can read the mounted configuration file.
+
+```sh
+docker run -d \
+  --name mieru-dbby \
+  --restart unless-stopped \
+  --mount "type=bind,src=$PWD/server.json,dst=/etc/mieru-dbby/server.json,readonly" \
+  -p 8964:8964/tcp \
+  ghcr.io/dobbyvpn/mieru-dbby:latest
+```
+
+Match the published TCP or UDP ports to your server configuration.
+
+```sh
+docker logs mieru-dbby
+docker stop --time 15 mieru-dbby
+```
+
+For production deployments, pin an exact release tag or image digest. Stable
+releases provide both `vX.Y.Z` and `X.Y.Z` tags, plus `X.Y`, `X` and `latest` aliases
+when they are the newest stable release in that scope. Prereleases receive only
+exact tags. SemVer build metadata keeps `+` in binary versions and release names;
+Docker tags replace it with `_`.
+
+Pushing a strict `v`-prefixed SemVer tag starts the release workflow. To verify an
+existing tag without publishing, run the **Release** workflow manually with
+`dry_run: true` (the default). Manual publication requires dispatching from `main`
+with `dry_run: false`. Builds and the container readiness, TCP and SIGTERM smoke
+test must pass before publication. Authentication uses only `GITHUB_TOKEN`;
+the repository must have permission to publish GHCR packages. Make the package
+public after its first publication to allow anonymous pulls.
+
+## Library usage
+
 A library client:
 
 ```go
@@ -164,9 +220,9 @@ No stock binary, reference implementation, or external network was accessed in t
 
 | Metric | Measurement |
 |---|---|
-| Go source lines (excluding tests and vendor) | 7239 |
-| Top-level tests | 100 |
-| Binary size | 6,380,432 bytes (6.08 MiB) |
+| Go source lines (excluding tests and vendor) | 7254 |
+| Top-level tests | 103 |
+| Binary size | 6,384,123 bytes (6.09 MiB) |
 | Idle RSS | **not measured** |
 | RSS at stated concurrency | **not measured** |
 | Goroutine count under load | **not measured** |

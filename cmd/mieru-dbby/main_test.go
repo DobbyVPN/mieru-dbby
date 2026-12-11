@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,65 @@ import (
 	"testing"
 	"time"
 )
+
+func TestVersion(t *testing.T) {
+	for _, arg := range []string{"version", "-version", "--version"} {
+		t.Run(arg, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if err := run(context.Background(), []string{arg}, &stdout, &stderr); err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("mieru-dbby %s (commit %s, built %s)\n", version, commit, date)
+			if stdout.String() != want {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("unexpected stderr: %s", &stderr)
+			}
+		})
+	}
+}
+
+func TestVersionWriteError(t *testing.T) {
+	want := errors.New("version output failed")
+	var stderr bytes.Buffer
+	if err := run(context.Background(), []string{"version"}, failingWriter{want}, &stderr); !errors.Is(err, want) {
+		t.Fatalf("run error = %v, want %v", err, want)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr: %s", &stderr)
+	}
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestVersionArguments(t *testing.T) {
+	for _, arg := range []string{"version", "-version", "--version"} {
+		for _, args := range [][]string{
+			{arg, "extra"},
+			{arg, "-config", "missing.json"},
+			{"client", arg},
+			{"server", arg},
+			{"client", "-config", "missing.json", arg},
+			{"server", "-config", "missing.json", arg},
+		} {
+			t.Run(strings.Join(args, " "), func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				if err := run(context.Background(), args, &stdout, &stderr); err == nil {
+					t.Fatal("accepted invalid version invocation")
+				}
+				if stdout.Len() != 0 {
+					t.Fatalf("unexpected stdout: %s", &stdout)
+				}
+				if !strings.Contains(stderr.String(), "mieru-dbby {version|-version|--version}") {
+					t.Fatalf("missing version usage in stderr: %s", &stderr)
+				}
+			})
+		}
+	}
+}
 
 type output struct {
 	mu    sync.Mutex

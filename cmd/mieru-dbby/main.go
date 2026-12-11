@@ -21,6 +21,13 @@ import (
 	"time"
 )
 
+// Set at link time for release builds.
+var (
+	version = "dev"
+	commit  = "unknown"
+	date    = "unknown"
+)
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -30,6 +37,13 @@ func main() {
 	}
 }
 func run(ctx context.Context, args []string, out, errOut io.Writer) error {
+	if len(args) == 1 {
+		switch args[0] {
+		case "version", "-version", "--version":
+			_, err := fmt.Fprintf(out, "mieru-dbby %s (commit %s, built %s)\n", version, commit, date)
+			return err
+		}
+	}
 	role := ""
 	clean := []string{}
 	for _, arg := range args {
@@ -47,6 +61,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	shutdown := fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown deadline")
 	fs.Usage = func() {
 		fmt.Fprintln(errOut, "usage: mieru-dbby {client|server} -config <path> [options]")
+		fmt.Fprintln(errOut, "       mieru-dbby {version|-version|--version}")
 		fs.PrintDefaults()
 	}
 	if e := fs.Parse(clean); e != nil {

@@ -1,0 +1,542 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag, e.g. v0.1.0
+        required: true
+        type: string
+      dry_run:
+        description: Build and verify without publishing
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Keep every queued release and serialize updates to rolling aliases.
+concurrency:
+  group: mieru-dbby-release
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/dobbyvpn/mieru-dbby
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      commit: ${{ steps.metadata.outputs.commit }}
+      date: ${{ steps.metadata.outputs.date }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
+      major: ${{ steps.validate.outputs.major }}
+      minor: ${{ steps.validate.outputs.minor }}
+      publish: ${{ steps.validate.outputs.publish }}
+    steps:
+      - name: Validate release request
+        id: validate
+        env:
+          REQUESTED_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+
+          number = r'(0|[1-9][0-9]*)'
+          identifier = r'(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          semver = (
+              rf'v{number}\.{number}\.{number}'
+              rf'(?:-({identifier}(?:\.{identifier})*))?'
+              r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+          )
+          tag = os.environ['REQUESTED_TAG']
+          match = re.fullmatch(semver, tag, flags=re.ASCII)
+          if not match:
+              raise SystemExit('Expected strict SemVer with a v prefix')
+          # Only Docker tags are normalized; binary metadata retains the Git tag.
+          docker_version = tag.replace('+', '_')
+          if len(docker_version) > 128:
+              raise SystemExit('Release tag exceeds the Docker tag length limit')
+          publish = os.environ['GITHUB_EVENT_NAME'] == 'push' or os.environ['DRY_RUN'] == 'false'
+          if publish and os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch':
+              if os.environ['GITHUB_REF'] != 'refs/heads/main':
+                  raise SystemExit('Manual publication must be dispatched from main')
+          values = {
+              'tag': tag, 'version': docker_version,
+              'major': match[1], 'minor': match[2],
+              'prerelease': str(match[4] is not None).lower(),
+              'publish': str(publish).lower(),
+          }
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              for key, value in values.items():
+                  print(f'{key}={value}', file=output)
+          PY
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/tags/${{ steps.validate.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve immutable build metadata
+        id: metadata
+        env:
+          TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$commit"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$commit" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          fi
+          date="$(date -u -d "@$(git show -s --format=%ct "$commit")" +'%Y-%m-%dT%H:%M:%SZ')"
+          printf 'commit=%s\ndate=%s\n' "$commit" "$date" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify and test
+        run: |
+          set -euo pipefail
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+          CGO_ENABLED=0 go build ./...
+
+  binaries:
+    needs: [prepare, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build and package seven targets
+        env:
+          VERSION: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+          TZ: UTC
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}"
+          stage=''
+          trap 'if [[ -n "$stage" ]]; then rm -rf "$stage"; fi' EXIT
+
+          for target in \
+            linux/amd64 linux/arm64 linux/386 linux/arm \
+            darwin/amd64 darwin/arm64 windows/amd64
+          do
+            os="${target%/*}"
+            arch="${target#*/}"
+            suffix="$arch"
+            exe=mieru-dbby
+            unset GOARM
+            if [[ "$arch" == arm ]]; then
+              export GOARM=7
+              suffix=armv7
+            fi
+            if [[ "$os" == windows ]]; then
+              exe=mieru-dbby.exe
+            fi
+            name="mieru-dbby_${VERSION}_${os}_${suffix}"
+            stage="$(mktemp -d)"
+
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+              go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" \
+                -o "$stage/$exe" ./cmd/mieru-dbby
+
+            cp LICENSE README.md "$stage/"
+            cp -R examples "$stage/"
+            if [[ "$target" == linux/amd64 ]]; then
+              expected="mieru-dbby $VERSION (commit $COMMIT, built $DATE)"
+              test "$("$stage/$exe" version)" = "$expected"
+              test "$("$stage/$exe" -version)" = "$expected"
+            fi
+
+            # Stable timestamps, ownership and archive headers make reruns comparable.
+            find "$stage" -exec touch -h -d "$DATE" {} +
+            if [[ "$os" == windows ]]; then
+              output="$PWD/dist/$name.zip"
+              (cd "$stage" && zip -X -qr "$output" "$exe" LICENSE README.md examples)
+            else
+              tar --sort=name --mtime="$DATE" --owner=0 --group=0 --numeric-owner \
+                --format=gnu -C "$stage" -cf - "$exe" LICENSE README.md examples |
+                gzip -n > "dist/$name.tar.gz"
+            fi
+            rm -rf "$stage"
+            stage=''
+          done
+
+          (
+            cd dist
+            sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            test "$(wc -l < SHA256SUMS.txt)" -eq 7
+          )
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-binaries
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  docker:
+    needs: [prepare, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Build and verify multi-platform OCI archive
+        env:
+          VERSION: ${{ needs.prepare.outputs.tag }}
+          DOCKER_VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+        run: |
+          set -euo pipefail
+          docker buildx create --name release-builder --driver docker-container --use
+          trap 'docker buildx rm release-builder >/dev/null 2>&1 || true' EXIT
+          docker buildx inspect --bootstrap
+          mkdir -p image
+          docker buildx build \
+            --platform linux/amd64,linux/arm64,linux/arm/v7 \
+            --build-arg VERSION="$VERSION" \
+            --build-arg COMMIT="$COMMIT" \
+            --build-arg DATE="$DATE" \
+            --tag "${IMAGE}:${DOCKER_VERSION}" \
+            --provenance=false \
+            --output type=oci,dest=image/mieru-dbby.oci.tar \
+            .
+
+          skopeo inspect --raw oci-archive:image/mieru-dbby.oci.tar |
+            jq -e '
+              [.manifests[].platform |
+                .os + "/" + .architecture +
+                (if .variant then "/" + .variant else "" end)
+              ] | sort == ["linux/amd64", "linux/arm/v7", "linux/arm64"]
+            '
+          skopeo --override-os linux --override-arch amd64 copy \
+            oci-archive:image/mieru-dbby.oci.tar docker-daemon:mieru-dbby:smoke
+
+      - name: Smoke test packaged server lifecycle
+        env:
+          VERSION: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+        run: |
+          set -euo pipefail
+          image=mieru-dbby:smoke
+          name=mieru-dbby-smoke
+          cleanup() {
+            docker logs "$name" 2>&1 || true
+            docker rm -f "$name" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          test "$(docker image inspect "$image" --format '{{.Config.User}}')" = '65532:65532'
+          test "$(docker run --rm "$image" version)" = \
+            "mieru-dbby $VERSION (commit $COMMIT, built $DATE)"
+          chmod a+r examples/server.json
+          docker run -d --name "$name" --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,src=$PWD/examples/server.json,dst=/etc/mieru-dbby/server.json,readonly" \
+            "$image"
+
+          ready=false
+          for ((i = 0; i < 30; i++)); do
+            test "$(docker inspect -f '{{.State.Running}}' "$name")" = true
+            if docker logs "$name" 2>&1 |
+                sed -n 's/^MIERU_DBBY_READY //p' |
+                jq -e '
+                  .version == 1 and .role == "server" and
+                  any(.listeners[];
+                    .network == "tcp" and .address == "127.0.0.1:8964")
+                ' >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = true
+          pid="$(docker inspect -f '{{.State.Pid}}' "$name")"
+          sudo nsenter --target "$pid" --net \
+            timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8964'
+          docker kill --signal=TERM "$name"
+          exit_code="$(timeout 15 docker wait "$name")"
+          test "$exit_code" = 0
+          test "$(docker inspect -f '{{.State.OOMKilled}}' "$name")" = false
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-image
+          path: image/mieru-dbby.oci.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [prepare, binaries, docker]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      DOCKER_VERSION: ${{ needs.prepare.outputs.version }}
+      COMMIT: ${{ needs.prepare.outputs.commit }}
+      DATE: ${{ needs.prepare.outputs.date }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-binaries
+          path: dist/
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-image
+          path: image/
+
+      - name: Revalidate artifacts and remote tag
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          suffixes = (
+              'linux_amd64.tar.gz', 'linux_arm64.tar.gz', 'linux_386.tar.gz',
+              'linux_armv7.tar.gz', 'darwin_amd64.tar.gz', 'darwin_arm64.tar.gz',
+              'windows_amd64.zip',
+          )
+          expected = {f'mieru-dbby_{os.environ["TAG"]}_{suffix}' for suffix in suffixes}
+          actual = {p.name for p in Path('dist').iterdir()}
+          if actual != expected | {'SHA256SUMS.txt'}:
+              raise SystemExit('Expected exactly seven archives and SHA256SUMS.txt')
+          checksums = Path('dist/SHA256SUMS.txt').read_text().splitlines()
+          if len(checksums) != 7 or {line.split('  ', 1)[1] for line in checksums} != expected:
+              raise SystemExit('Unexpected checksum entries')
+          PY
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          skopeo inspect --raw oci-archive:image/mieru-dbby.oci.tar |
+            jq -e '
+              [.manifests[].platform |
+                .os + "/" + .architecture +
+                (if .variant then "/" + .variant else "" end)
+              ] | sort == ["linux/amd64", "linux/arm/v7", "linux/arm64"]
+            '
+
+          # Resolve lightweight tags and any annotated-tag chain using the API.
+          object="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object')"
+          for ((i = 0; i < 10; i++)); do
+            type="$(jq -r .type <<< "$object")"
+            sha="$(jq -r .sha <<< "$object")"
+            if [[ "$type" == commit ]]; then
+              break
+            fi
+            test "$type" = tag
+            object="$(gh api "repos/$GH_REPO/git/tags/$sha" --jq '.object')"
+          done
+          test "$type" = commit
+          test "$sha" = "$COMMIT"
+
+      - name: Calculate eligible rolling aliases
+        id: policy
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          releases = [release for page in json.loads((temp / 'releases.json').read_text()) for release in page]
+          stable = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?', re.ASCII)
+
+          def version(tag):
+              match = stable.fullmatch(tag)
+              return tuple(map(int, match.groups())) if match else None
+
+          tag = os.environ['TAG']
+          candidate = version(tag)
+          published = [
+              version(release['tag_name']) for release in releases
+              if not release['draft'] and not release['prerelease'] and version(release['tag_name']) is not None
+          ]
+          aliases = []
+          latest = False
+          if candidate is not None:
+              versions = published + [candidate]
+              major, minor, _ = candidate
+              if candidate == max(v for v in versions if v[:2] == candidate[:2]):
+                  aliases.append(f'{major}.{minor}')
+              if candidate == max(v for v in versions if v[0] == major):
+                  aliases.append(str(major))
+              latest = candidate == max(versions)
+              if latest:
+                  aliases.append('latest')
+          (temp / 'rolling-aliases.txt').write_text(''.join(f'{alias}\n' for alias in aliases))
+          existing = next((release for release in releases if release['tag_name'] == tag), None)
+          (temp / 'release-state.json').write_text(json.dumps(existing))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'latest={str(latest).lower()}', file=output)
+          PY
+
+      - name: Publish verified artifacts
+        env:
+          LATEST: ${{ steps.policy.outputs.latest }}
+        run: |
+          set -euo pipefail
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$GH_TOKEN" |
+            skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+          verify_index() {
+            jq -e '
+              [.manifests[].platform |
+                .os + "/" + .architecture +
+                (if .variant then "/" + .variant else "" end)
+              ] | sort == ["linux/amd64", "linux/arm/v7", "linux/arm64"]
+            ' "$1" >/dev/null
+          }
+          verify_metadata() {
+            local ref="$1" arch
+            for arch in amd64 arm64 arm; do
+              skopeo --override-os linux --override-arch "$arch" --override-variant "$(
+                if [[ "$arch" == arm ]]; then printf v7; fi
+              )" inspect --config "$ref" |
+                jq -e --arg commit "$COMMIT" --arg version "$TAG" --arg date "$DATE" '
+                  .config.Labels["org.opencontainers.image.revision"] == $commit and
+                  .config.Labels["org.opencontainers.image.version"] == $version and
+                  .config.Labels["org.opencontainers.image.created"] == $date
+                ' >/dev/null
+            done
+          }
+          archive=oci-archive:image/mieru-dbby.oci.tar
+          skopeo inspect --raw "$archive" > "$RUNNER_TEMP/source-index.json"
+          verify_index "$RUNNER_TEMP/source-index.json"
+          verify_metadata "$archive"
+          digest="$(skopeo manifest-digest "$RUNNER_TEMP/source-index.json")"
+          exact_tags=("$DOCKER_VERSION" "${DOCKER_VERSION#v}")
+
+          # Fail closed on registry errors; only a missing name/manifest is absent.
+          # Check every architecture before allowing an exact tag to be reused.
+          for tag in "${exact_tags[@]}"; do
+            ref="docker://${IMAGE}:${tag}"
+            if skopeo inspect --raw "$ref" > "$RUNNER_TEMP/remote-index.json" 2> "$RUNNER_TEMP/inspect-error"; then
+              verify_index "$RUNNER_TEMP/remote-index.json"
+              verify_metadata "$ref"
+            elif ! grep -Eiq 'manifest unknown|name unknown' "$RUNNER_TEMP/inspect-error"; then
+              cat "$RUNNER_TEMP/inspect-error" >&2
+              exit 1
+            fi
+          done
+
+          # Compare existing assets by bytes. Resume partial drafts without clobbering;
+          # an already published release must have the complete, identical asset set.
+          mkdir -p "$RUNNER_TEMP/existing-assets"
+          if [[ "$(jq -r 'if . == null then 0 else (.assets | length) end' "$RUNNER_TEMP/release-state.json")" != 0 ]]; then
+            gh release download "$TAG" --dir "$RUNNER_TEMP/existing-assets"
+          fi
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          release = json.loads((temp / 'release-state.json').read_text())
+          expected = {path.name: path for path in Path('dist').iterdir()}
+          existing = {path.name: path for path in (temp / 'existing-assets').iterdir()}
+          if existing.keys() - expected.keys():
+              raise SystemExit('Existing release contains unexpected assets')
+          for name, path in existing.items():
+              if hashlib.sha256(path.read_bytes()).digest() != hashlib.sha256(expected[name].read_bytes()).digest():
+                  raise SystemExit(f'Existing asset differs: {name}; refusing replacement')
+          missing = sorted(expected.keys() - existing.keys())
+          if release is not None and not release['draft'] and missing:
+              raise SystemExit('Published release is incomplete; refusing modification')
+          (temp / 'missing-assets.txt').write_text(''.join(f'dist/{name}\n' for name in missing))
+          PY
+
+          if [[ "$(jq -r '. == null' "$RUNNER_TEMP/release-state.json")" == true ]]; then
+            flags=()
+            if [[ "$PRERELEASE" == true ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" \
+              --generate-notes --latest=false "${flags[@]}"
+          fi
+          mapfile -t missing < "$RUNNER_TEMP/missing-assets.txt"
+          if ((${#missing[@]})); then
+            gh release upload "$TAG" "${missing[@]}"
+          fi
+
+          # Publish the same OCI archive that passed the smoke test, preserving digests.
+          verify_remote() {
+            local ref="$1"
+            skopeo inspect --raw "$ref" > "$RUNNER_TEMP/published-index.json"
+            verify_index "$RUNNER_TEMP/published-index.json"
+            test "$(skopeo manifest-digest "$RUNNER_TEMP/published-index.json")" = "$digest"
+          }
+          for tag in "${exact_tags[@]}"; do
+            ref="docker://${IMAGE}:${tag}"
+            skopeo copy --all --preserve-digests "$archive" "$ref"
+            verify_remote "$ref"
+          done
+
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --latest="$LATEST"
+
+          # Copy aliases from the verified immutable digest, after the release is public.
+          while IFS= read -r alias; do
+            ref="docker://${IMAGE}:${alias}"
+            skopeo copy --all --preserve-digests "docker://${IMAGE}@${digest}" "$ref"
+            verify_remote "$ref"
+          done < "$RUNNER_TEMP/rolling-aliases.txt"
