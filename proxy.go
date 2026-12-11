@@ -14,6 +14,11 @@ import (
 )
 
 func (s *Server) policy(ctx context.Context, u User, a Addr, cmd byte, resolved bool) error {
+	ip := net.ParseIP(strings.TrimSuffix(a.Host, "."))
+	if ip != nil && (ip.IsUnspecified() && !u.AllowLoopbackIP ||
+		(ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) && !u.AllowPrivateIP) {
+		return socks.ReplyError(2)
+	}
 	if !resolved {
 		h := strings.ToLower(strings.TrimSuffix(a.Host, "."))
 		ip := net.ParseIP(h)

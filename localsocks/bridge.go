@@ -314,13 +314,22 @@ func (b *Bridge) handle(c net.Conn) {
 			return
 		}
 		done := make(chan struct{})
+		halfClosed := make(chan struct{})
 		go func() {
 			defer close(done)
 			_, err := io.Copy(out, c)
-			closeStream(c, err)
-			out.Close()
+			if err != nil {
+				closeStream(c, err)
+				out.Close()
+			} else {
+				close(halfClosed)
+				_ = out.SetReadDeadline(time.Now().Add(time.Minute))
+			}
+			// A local TCP FIN ends only upload. The tunneled protocol has no
+			// write-half close; keep it live until download EOF or its idle
+			// expiry, so an already requested response can finish draining.
 		}()
-		_, err := io.Copy(c, out)
+		_, err := io.Copy(c, halfCloseReader{out, halfClosed})
 		closeStream(c, err)
 		out.Close()
 		<-done
@@ -329,6 +338,20 @@ func (b *Bridge) handle(c net.Conn) {
 	default:
 		_ = reply(c, 7, mieru.Addr{Host: "0.0.0.0"})
 	}
+}
+
+type halfCloseReader struct {
+	net.Conn
+	halfClosed <-chan struct{}
+}
+
+func (r halfCloseReader) Read(p []byte) (int, error) {
+	select {
+	case <-r.halfClosed:
+		_ = r.Conn.SetReadDeadline(time.Now().Add(time.Minute))
+	default:
+	}
+	return r.Conn.Read(p)
 }
 
 // closeStream makes a failed tunnel visible to local TCP readers as an error.

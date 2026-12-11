@@ -17,7 +17,7 @@ import (
 	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 )
 
-func astraResponse(s string) []byte {
+func maskedResponse(s string) []byte {
 	b := []byte(s)
 	for i := range b {
 		b[i] ^= 0xa5
@@ -25,7 +25,7 @@ func astraResponse(s string) []byte {
 	return b
 }
 
-func TestAstraH1ApplicationCloseReleasesUnreadOwnership(t *testing.T) {
+func TestApplicationCloseReleasesUnreadOwnership(t *testing.T) {
 	for _, network := range []string{"tcp", "udp"} {
 		t.Run(network, func(t *testing.T) {
 			_, address := startServer(t, network, 0, false)
@@ -43,13 +43,13 @@ func TestAstraH1ApplicationCloseReleasesUnreadOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 				ss := conn.(*proxyConn).session
-				polishWait(t, func() bool { ss.mu.Lock(); defer ss.mu.Unlock(); return ss.inBytes >= 6 })
+				hardeningWait(t, func() bool { ss.mu.Lock(); defer ss.mu.Unlock(); return ss.inBytes >= 6 })
 				if err = conn.Close(); err != nil {
 					t.Fatal(err)
 				}
 				conn = nil // the application no longer owns or drains this stream
 				ss = nil
-				polishWait(t, func() bool { return c.r.sessions.Load() == 0 && c.r.bytes.Load() == 0 })
+				hardeningWait(t, func() bool { return c.r.sessions.Load() == 0 && c.r.bytes.Load() == 0 })
 			}
 			if c.closed {
 				t.Fatal("test must use a single long-lived client")
@@ -58,7 +58,7 @@ func TestAstraH1ApplicationCloseReleasesUnreadOwnership(t *testing.T) {
 	}
 }
 
-func TestAstraH1CloseWhileTCPIntakeIsBackpressured(t *testing.T) {
+func TestCloseWhileTCPIntakeIsBackpressured(t *testing.T) {
 	s, _, _ := unitUDP(t)
 	s.u.udp = false
 	s.u.r.maxBytes = 1 // the incoming record cannot enter the delivery queue
@@ -66,7 +66,7 @@ func TestAstraH1CloseWhileTCPIntakeIsBackpressured(t *testing.T) {
 	go func() {
 		done <- s.receive(wire.Segment{Meta: wire.Metadata{Type: 7, ID: s.id, Seq: 0}, Body: []byte("unread")})
 	}()
-	polishWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.recv == 1 })
+	hardeningWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.recv == 1 })
 	s.finalize(nil)
 	s.Close()
 	select {
@@ -82,7 +82,7 @@ func TestAstraH1CloseWhileTCPIntakeIsBackpressured(t *testing.T) {
 	}
 }
 
-func TestAstraH2RollingQuotaBoundariesAndReload(t *testing.T) {
+func TestRollingQuotaBoundariesAndReload(t *testing.T) {
 	user := User{Name: "alice", Password: "test-only", Quotas: []Quota{{Days: 1, Megabytes: 1}, {Days: 2, Megabytes: 2}}}
 	s, err := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{user}})
 	if err != nil {
@@ -98,8 +98,8 @@ func TestAstraH2RollingQuotaBoundariesAndReload(t *testing.T) {
 		}
 	}
 	v := s.usage[user.Name]
-	if len(v.points) > 85 || v.up != 5000 || v.down != 10000 {
-		t.Fatal("minute aggregation or metrics", len(v.points), v.up, v.down)
+	if v.bucketCount() > 85 || v.up != 5000 || v.down != 10000 {
+		t.Fatal("bounded aggregation or metrics", v.bucketCount(), v.up, v.down)
 	}
 	// Retire the earlier samples, then exercise exact second boundaries in the
 	// same minute and both configured rolling intervals independently.
@@ -115,7 +115,7 @@ func TestAstraH2RollingQuotaBoundariesAndReload(t *testing.T) {
 	if !s.quotaOKAt(user, base.Add(48*time.Hour)) {
 		t.Fatal("first event failed to expire at its exact two-day boundary")
 	}
-	if !s.quotaOKAt(user, base.Add(48*time.Hour+5*time.Second)) || len(v.points) > 1 {
+	if !s.quotaOKAt(user, base.Add(48*time.Hour+5*time.Second)) || v.bucketCount() > 1 {
 		t.Fatal("boundary bucket failed to expire")
 	}
 	user.Quotas = nil
@@ -123,7 +123,7 @@ func TestAstraH2RollingQuotaBoundariesAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.accountAt(user.Name, 8<<20, 0, base.Add(49*time.Hour))
-	if len(v.points) != 0 || !s.quotaOKAt(user, base.Add(49*time.Hour)) {
+	if v.bucketCount() != 0 || !s.quotaOKAt(user, base.Add(49*time.Hour)) {
 		t.Fatal("unlimited users retained quota history")
 	}
 	user.Quotas = []Quota{{Days: 1, Megabytes: 1}}
@@ -137,12 +137,12 @@ func TestAstraH2RollingQuotaBoundariesAndReload(t *testing.T) {
 	if s.quotaOKAt(user, base.Add(49*time.Hour)) || !s.quotaOKAt(user, base.Add(73*time.Hour)) {
 		t.Fatal("reenabled quota or exact expiry failed")
 	}
-	if len(v.points) != 0 {
+	if v.bucketCount() != 0 {
 		t.Fatal("fully expired history retained")
 	}
 }
 
-func TestAstraH3ExclusiveRemoteCompletion(t *testing.T) {
+func TestExclusiveRemoteCompletion(t *testing.T) {
 	for _, owner := range []string{"receive", "output"} {
 		t.Run(owner, func(t *testing.T) {
 			s, now, packets := unitUDP(t)
@@ -158,7 +158,7 @@ func TestAstraH3ExclusiveRemoteCompletion(t *testing.T) {
 			} else {
 				go func() { _, err := s.output(); completed <- err }()
 			}
-			polishWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.remoteCompleting })
+			hardeningWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.remoteCompleting })
 			loser := make(chan error, 1)
 			go func() {
 				if owner == "receive" {
@@ -196,9 +196,9 @@ func TestAstraH3ExclusiveRemoteCompletion(t *testing.T) {
 	}
 }
 
-func TestAstraH4AuthenticatedTCPOrdinaryTimeoutRearms(t *testing.T) {
+func TestAuthenticatedTCPOrdinaryTimeoutRearms(t *testing.T) {
 	accepted := make(chan *authDeadlineConn, 1)
-	s := polishServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Transport: Transport{StreamListen: func(ctx context.Context, network, _ string) (net.Listener, error) {
+	s := hardeningServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Transport: Transport{StreamListen: func(ctx context.Context, network, _ string) (net.Listener, error) {
 		l, err := (&net.ListenConfig{}).Listen(ctx, network, "127.0.0.1:0")
 		return &authDeadlineListener{l, accepted}, err
 	}}})
@@ -209,7 +209,7 @@ func TestAstraH4AuthenticatedTCPOrdinaryTimeoutRearms(t *testing.T) {
 	}
 	defer conn.Close()
 	wrapped := <-accepted
-	polishWait(t, func() bool {
+	hardeningWait(t, func() bool {
 		wrapped.mu.Lock()
 		defer wrapped.mu.Unlock()
 		return len(wrapped.deadlines) >= 5 // multiple compressed 60–120 s timeouts
@@ -219,7 +219,7 @@ func TestAstraH4AuthenticatedTCPOrdinaryTimeoutRearms(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := make([]byte, 11)
-	if _, err = io.ReadFull(conn, got); err != nil || !bytes.Equal(got, astraResponse("still alive")) {
+	if _, err = io.ReadFull(conn, got); err != nil || !bytes.Equal(got, maskedResponse("still alive")) {
 		t.Fatalf("authenticated idle connection died: %q %v", got, err)
 	}
 }
@@ -237,7 +237,7 @@ func (c *deadlineSpy) SetReadDeadline(at time.Time) error {
 	return c.Conn.SetReadDeadline(at)
 }
 
-func TestAstraH4FirstRecordAndFailureDiscardShareAdmissionBudget(t *testing.T) {
+func TestFirstRecordAndFailureDiscardShareAdmissionBudget(t *testing.T) {
 	for _, validHeader := range []bool{false, true} {
 		t.Run(map[bool]string{false: "failure-discard", true: "partial-authenticated-body"}[validHeader], func(t *testing.T) {
 			s, err := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{{Name: "alice", Password: "test-only"}}})
@@ -287,7 +287,7 @@ func TestAstraH4FirstRecordAndFailureDiscardShareAdmissionBudget(t *testing.T) {
 	}
 }
 
-func TestAstraM1ExpiredWriteDoesNotAdvanceSiblingCipher(t *testing.T) {
+func TestExpiredWriteDoesNotAdvanceSiblingCipher(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
 	r := newResources(Limits{MaxSessions: 8}, false)
@@ -341,7 +341,7 @@ func TestAstraM1ExpiredWriteDoesNotAdvanceSiblingCipher(t *testing.T) {
 	}
 }
 
-func TestAstraM3ReloadRevokesNewSessionsOnAuthenticatedUnderlay(t *testing.T) {
+func TestReloadRevokesNewSessionsOnAuthenticatedUnderlay(t *testing.T) {
 	for _, network := range []string{"tcp", "udp"} {
 		for _, change := range []string{"remove", "password"} {
 			t.Run(network+"/"+change, func(t *testing.T) {
@@ -372,7 +372,7 @@ func TestAstraM3ReloadRevokesNewSessionsOnAuthenticatedUnderlay(t *testing.T) {
 					t.Fatal(err)
 				}
 				got := make([]byte, 8)
-				if _, err = io.ReadFull(conn, got); err != nil || !bytes.Equal(got, astraResponse("existing")) {
+				if _, err = io.ReadFull(conn, got); err != nil || !bytes.Equal(got, maskedResponse("existing")) {
 					t.Fatalf("existing session lost snapshot: %q %v", got, err)
 				}
 				if change == "password" {
@@ -384,7 +384,7 @@ func TestAstraM3ReloadRevokesNewSessionsOnAuthenticatedUnderlay(t *testing.T) {
 	}
 }
 
-func TestAstraM4UnexpectedServerListenerFailure(t *testing.T) {
+func TestUnexpectedServerListenerFailure(t *testing.T) {
 	for _, network := range []string{"tcp", "udp"} {
 		t.Run(network, func(t *testing.T) {
 			s, err := NewServer(ServerConfig{ListenAddress: "127.0.0.1", Ports: []PortSpec{{Port: 8964, Network: network}}, Users: []User{{Name: "alice", Password: "test-only"}}, Transport: Transport{
@@ -423,7 +423,7 @@ func TestAstraM4UnexpectedServerListenerFailure(t *testing.T) {
 	}
 }
 
-func TestAstraM6DeferredCONNECTPreservesCallerDeadlines(t *testing.T) {
+func TestDeferredCONNECTPreservesCallerDeadlines(t *testing.T) {
 	_, address := startServer(t, "tcp", 0, false)
 	c := testClient(t, "tcp", address, 0, false, true, "alice", "test-only")
 	conn, err := c.Dial(testContext(t), "tcp", tcpDestination(t))
@@ -439,7 +439,7 @@ func TestAstraM6DeferredCONNECTPreservesCallerDeadlines(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := make([]byte, 9)
-	if _, err = io.ReadFull(conn, got); err != nil || !bytes.Equal(got, astraResponse("handshake")) {
+	if _, err = io.ReadFull(conn, got); err != nil || !bytes.Equal(got, maskedResponse("handshake")) {
 		t.Fatal(string(got), err)
 	}
 	p.mu.Lock()
@@ -460,7 +460,7 @@ func TestAstraM6DeferredCONNECTPreservesCallerDeadlines(t *testing.T) {
 	}
 }
 
-func TestAstraL4EmbeddingOwnershipAndNonceDocumentation(t *testing.T) {
+func TestEmbeddingOwnershipAndNonceDocumentation(t *testing.T) {
 	b, err := os.ReadFile("README.md")
 	if err != nil {
 		t.Fatal(err)

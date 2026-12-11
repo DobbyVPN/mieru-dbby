@@ -13,7 +13,7 @@ import (
 	"github.com/DobbyVPN/mieru-dbby/internal/socks"
 )
 
-func TestPolishBridgeSessionFailureReturnsLocalReadError(t *testing.T) {
+func TestBridgeSessionFailureReturnsLocalReadError(t *testing.T) {
 	peers := make(chan net.Conn, 1)
 	srv, e := mieru.NewServer(mieru.ServerConfig{Ports: []mieru.PortSpec{{Port: 8964, Network: "tcp"}}, Users: []mieru.User{{Name: "alice", Password: "test-only"}}, Transport: mieru.Transport{
 		StreamListen: func(ctx context.Context, n, a string) (net.Listener, error) {

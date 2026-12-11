@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestAstraM5QuotaInt64Imports(t *testing.T) {
+func TestQuotaInt64Imports(t *testing.T) {
 	const limit = int64(1) << 40
 	c, err := FromUpstreamServerJSON([]byte(`{"portBindings":[{"port":8964,"protocol":"TCP"}],"users":[{"name":"alice","password":"test-only","quotas":[{"days":1,"megabytes":1099511627776}]}]}`))
 	if err != nil || c.Users[0].Quotas[0].Megabytes != limit {

@@ -32,6 +32,58 @@ type closedSession struct {
 	id      sessionID
 	expires time.Time
 }
+
+// frameMutex serializes whole frames and permits cancellation while waiting.
+// Its zero value is ready to use, including by package-level test fixtures.
+type frameMutex struct {
+	once sync.Once
+	gate chan struct{}
+}
+
+func (m *frameMutex) channel() chan struct{} {
+	m.once.Do(func() { m.gate = make(chan struct{}, 1) })
+	return m.gate
+}
+func (m *frameMutex) Lock()   { m.channel() <- struct{}{} }
+func (m *frameMutex) Unlock() { <-m.channel() }
+
+func (u *underlay) lockFrame(s *session, application bool) error {
+	gate := u.writeMu.channel()
+	for {
+		s.mu.Lock()
+		changed := s.changed
+		wd := earlierDeadline(s.wd, s.handshakeDeadline)
+		s.mu.Unlock()
+		var timer *time.Timer
+		var expiry <-chan time.Time
+		if application && !u.udp && !wd.IsZero() {
+			if !time.Now().Before(wd) {
+				return os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(time.Until(wd))
+			expiry = timer.C
+		}
+		acquired := false
+		select {
+		case gate <- struct{}{}:
+			acquired = true
+		case <-changed:
+		case <-expiry: // Re-read the deadline: it may have been extended.
+		case <-u.ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return ErrClosed
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if acquired {
+			return nil
+		}
+	}
+}
+
 type underlay struct {
 	upstreamIP               net.IP
 	authDeadline             time.Time
@@ -53,7 +105,7 @@ type underlay struct {
 	disabledAt               time.Time
 	sentBytes, receivedBytes atomic.Uint64
 	mu                       sync.Mutex
-	writeMu                  sync.Mutex
+	writeMu                  frameMutex
 	sessions                 map[sessionID]*session
 	closedSessions           map[sessionID]struct{}
 	closedSessionOrder       []closedSession
@@ -140,7 +192,10 @@ func (u *underlay) sendNew(s *session, m wire.Metadata, b []byte) error {
 	return u.sendFrame(s, m, b, true)
 }
 func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate bool) error {
-	u.writeMu.Lock()
+	application := m.Type == 2 || m.Type == 6 || m.Type == 7 || m.Type >= 10
+	if err := u.lockFrame(s, application); err != nil {
+		return err
+	}
 	defer u.writeMu.Unlock()
 	if u.ctx.Err() != nil {
 		return ErrClosed
@@ -166,7 +221,6 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 	}
 	wd := earlierDeadline(s.wd, s.handshakeDeadline)
 	s.mu.Unlock()
-	application := m.Type == 2 || m.Type == 6 || m.Type == 7 || m.Type >= 10
 	if !u.udp && application && !wd.IsZero() && !time.Now().Before(wd) {
 		return os.ErrDeadlineExceeded
 	}
@@ -285,11 +339,10 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		return e
 	}
 	u.sentBytes.Add(uint64(len(v)))
-	deadline := time.Now().Add(10 * time.Second)
-	if application && !wd.IsZero() && wd.Before(deadline) {
-		deadline = wd
-	}
-	_ = u.conn.SetWriteDeadline(deadline)
+	// An implicit frame must finish atomically. A session deadline bounds lock
+	// acquisition/preparation only; applying it here could truncate this frame
+	// and destroy every sibling's cipher stream on the shared connection.
+	_ = u.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if u.pattern.Fragment && m.Control() {
 		a := int(math.Sqrt(float64(len(v)))) + 1
 		upper := max(a, len(v)/2)
@@ -629,7 +682,8 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 			u.mu.Unlock()
 			return nil
 		}
-		if !u.server.quotaOK(user) {
+		usage := u.server.admitUsage(user)
+		if usage == nil {
 			u.r.sessions.Add(-1)
 			u.mu.Unlock()
 			tmp := newSession(u, m.ID, peer, key, user)
@@ -637,6 +691,7 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Status: 1}, nil)
 		}
 		s = newSession(u, m.ID, peer, key, user)
+		s.usage = usage
 		s.proxyActive = true
 		defer func() {
 			if !handedOff {

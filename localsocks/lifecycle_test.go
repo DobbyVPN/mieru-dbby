@@ -10,7 +10,7 @@ import (
 	mieru "github.com/DobbyVPN/mieru-dbby"
 )
 
-func TestAstraM4UnexpectedBridgeListenerFailure(t *testing.T) {
+func TestUnexpectedBridgeListenerFailure(t *testing.T) {
 	b, err := New(context.Background(), client(t), Options{Authentication: "none"})
 	if err != nil {
 		t.Fatal(err)

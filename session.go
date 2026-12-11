@@ -22,6 +22,7 @@ type outgoing struct {
 	attempts, dups int
 }
 type session struct {
+	usage                                         *usage
 	ctx                                           context.Context
 	cancel                                        context.CancelFunc
 	proxyActive                                   bool

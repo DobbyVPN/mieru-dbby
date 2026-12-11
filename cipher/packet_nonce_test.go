@@ -9,36 +9,41 @@ import (
 	"testing"
 )
 
-func TestAstraM2MillionPacketNoncesAndHintCarry(t *testing.T) {
+func TestPacketNoncePermutationAndSafePayloadSeparation(t *testing.T) {
 	var generator PacketNonces
 	prefix := bytes.Repeat([]byte{0xa5}, 12)
+	const packets = 100001
+	seen := make(map[uint64]bool, packets)
 	var previous uint64
-	for i := 0; i < 1000001; i++ {
+	rises, falls := 0, 0
+	for i := 0; i < packets; i++ {
 		n, err := generator.Next("alice", func(n []byte) error { copy(n, prefix); return nil })
 		if err != nil {
 			t.Fatalf("packet %d: %v", i, err)
 		}
 		counter := binary.BigEndian.Uint64(n[12:20])
-		if counter&1 != 0 || i > 0 && counter != previous+2 || !MatchesHint(n, "alice") || !bytes.Equal(n[:12], prefix) {
-			t.Fatal("counter, rewrite or hint", i, n)
+		if seen[counter] || !MatchesHint(n, "alice") || !bytes.Equal(n[:12], prefix) {
+			t.Fatal("permutation collision, rewrite or hint", i, n)
 		}
-		if i%2 == 0 { // force the full four-byte hint carry into the counter
-			for j := 20; j < 24; j++ {
-				n[j] = 255
+		seen[counter] = true
+		if i > 0 {
+			if counter > previous {
+				rises++
+			} else {
+				falls++
 			}
 		}
+		if binary.BigEndian.Uint32(n[20:24]) == math.MaxUint32 {
+			t.Fatal("unsafe payload carry", n)
+		}
 		payload := Inc(n)
-		pc := binary.BigEndian.Uint64(payload[12:20])
-		if payload == n || pc < counter || pc > counter+1 || i > 0 && pc <= previous+1 {
-			t.Fatal("metadata/payload collision", i, n, payload)
+		if payload == n || !bytes.Equal(payload[12:20], n[12:20]) {
+			t.Fatal("payload changed the unique counter", n, payload)
 		}
-		if i%2 == 0 && pc != counter+1 {
-			t.Fatal("forced carry was not exercised")
-		}
-		// All previous operations have counter <= previous+1. Both of this
-		// packet's counters exceed that bound, proving disjointness without a
-		// million-entry test map. The two operations also differ within a packet.
 		previous = counter
+	}
+	if rises < packets/4 || falls < packets/4 {
+		t.Fatal("counter is distinguishably monotonic", rises, falls)
 	}
 	// Retained generator state is fixed; no reservation history can grow.
 	typ := reflect.TypeOf(&generator).Elem()
@@ -48,19 +53,44 @@ func TestAstraM2MillionPacketNoncesAndHintCarry(t *testing.T) {
 			t.Fatal("generator retains variable-sized state", typ.Field(i).Name)
 		}
 	}
-	generator.next.Store(math.MaxUint64 - 3)
-	last, err := generator.Next("alice", nil)
-	if err != nil || binary.BigEndian.Uint64(last[12:20]) != math.MaxUint64-3 {
-		t.Fatal(last, err)
+	generator.next = math.MaxUint64 - 1
+	for _, counter := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {
+		last, err := generator.Next("", func(n []byte) error { clear(n[20:24]); return nil })
+		if err != nil || binary.BigEndian.Uint64(last[12:20]) != generator.permute(counter) {
+			t.Fatal(last, err)
+		}
 	}
 	for i := 0; i < 2; i++ {
-		if _, err = generator.Next("alice", nil); err != ErrNonceReuse {
+		if _, err := generator.Next("alice", nil); err != ErrNonceReuse {
 			t.Fatal("counter wrapped", err)
 		}
 	}
 }
 
-func TestAstraM2ConcurrentPacketNonceAllocation(t *testing.T) {
+func TestPacketNonceRejectsPayloadCarry(t *testing.T) {
+	var g PacketNonces
+	n, err := g.Next("", func(n []byte) error {
+		for i := 20; i < 24; i++ {
+			n[i] = 255
+		}
+		return nil
+	})
+	if err != nil || g.next < 2 || binary.BigEndian.Uint32(n[20:24]) == math.MaxUint32 {
+		t.Fatal("forbidden tail was not retried", n, g.next, err)
+	}
+	// Burn the final counter on a forbidden tail: retry must fail closed.
+	g.next = math.MaxUint64
+	if _, err = g.Next("", func(n []byte) error {
+		for i := 20; i < 24; i++ {
+			n[i] = 255
+		}
+		return nil
+	}); err != ErrNonceReuse {
+		t.Fatal("carry retry wrapped the counter", err)
+	}
+}
+
+func TestConcurrentPacketNonceAllocation(t *testing.T) {
 	var g PacketNonces
 	var wg sync.WaitGroup
 	allocated := make(chan uint64, 4096)
@@ -82,7 +112,7 @@ func TestAstraM2ConcurrentPacketNonceAllocation(t *testing.T) {
 	close(allocated)
 	seen := map[uint64]bool{}
 	for n := range allocated {
-		if seen[n] || n&1 != 0 {
+		if seen[n] {
 			t.Fatal("concurrent reuse", n)
 		}
 		seen[n] = true

@@ -17,11 +17,11 @@ import (
 	"github.com/DobbyVPN/mieru-dbby/internal/wire"
 )
 
-func TestPolishUDPReplaySourceOwnership(t *testing.T) {
+func TestUDPReplaySourceOwnership(t *testing.T) {
 	var dials atomic.Int32
 	var peersMu sync.Mutex
 	var peers []net.Conn
-	s := polishServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "udp"}}, Limits: Limits{ReplayCapacity: ptr(2)}, Transport: Transport{
+	s := hardeningServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "udp"}}, Limits: Limits{ReplayCapacity: ptr(2)}, Transport: Transport{
 		PacketListen: func(ctx context.Context, n, a string) (net.PacketConn, error) {
 			return (&net.ListenConfig{}).ListenPacket(ctx, n, "127.0.0.1:0")
 		},
@@ -98,7 +98,7 @@ func TestPolishUDPReplaySourceOwnership(t *testing.T) {
 	req, _ := socks.Request(1, Addr{Host: "127.0.0.1", Port: 80})
 	captured := makePacket(2, 101, req)
 	write(first, captured)
-	polishWait(t, func() bool { return dials.Load() == 1 })
+	hardeningWait(t, func() bool { return dials.Load() == 1 })
 	write(first, captured) // Retransmission from its original source is permitted.
 	marker := makePacket(4, 202, nil)
 	write(first, marker)
@@ -115,11 +115,11 @@ func TestPolishUDPReplaySourceOwnership(t *testing.T) {
 	}
 }
 
-func TestPolishUDPClosedSessionOpenReplay(t *testing.T) {
+func TestUDPClosedSessionOpenReplay(t *testing.T) {
 	var dials atomic.Int32
 	var peersMu sync.Mutex
 	var peers []net.Conn
-	s := polishServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "udp"}}, Limits: Limits{ReplayCapacity: ptr(0)}, Transport: Transport{
+	s := hardeningServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "udp"}}, Limits: Limits{ReplayCapacity: ptr(0)}, Transport: Transport{
 		PacketListen: func(ctx context.Context, n, a string) (net.PacketConn, error) {
 			return (&net.ListenConfig{}).ListenPacket(ctx, n, "127.0.0.1:0")
 		},
@@ -194,10 +194,10 @@ func TestPolishUDPClosedSessionOpenReplay(t *testing.T) {
 	captured := makePacket(wire.Metadata{Type: 2, ID: 101}, req)
 	write(captured)
 	waitReply(3, 101)
-	polishWait(t, func() bool { return dials.Load() == 1 })
+	hardeningWait(t, func() bool { return dials.Load() == 1 })
 	write(makePacket(wire.Metadata{Type: 4, ID: 101, Seq: 1, Ack: 2}, nil))
 	waitReply(5, 101)
-	polishWait(t, func() bool { return s.Metrics().Sessions == 0 })
+	hardeningWait(t, func() bool { return s.Metrics().Sessions == 0 })
 
 	// Protection must survive both an exact replay and a retry with a fresh nonce,
 	// even when the nonce replay cache is disabled.
@@ -218,10 +218,10 @@ func TestPolishUDPClosedSessionOpenReplay(t *testing.T) {
 	// A new session from the same source must still reach the destination.
 	write(makePacket(wire.Metadata{Type: 2, ID: 102}, req))
 	waitReply(3, 102)
-	polishWait(t, func() bool { return dials.Load() == 2 })
+	hardeningWait(t, func() bool { return dials.Load() == 2 })
 }
 
-func TestPolishUDPClosedSessionTombstoneBounds(t *testing.T) {
+func TestUDPClosedSessionTombstoneBounds(t *testing.T) {
 	s, now, p := unitUDP(t)
 	u := s.u
 	delete(u.sessions, u.sid(s.id, s.peer))
@@ -279,7 +279,7 @@ func TestPolishUDPClosedSessionTombstoneBounds(t *testing.T) {
 	}
 }
 
-func TestPolishUDPGapRecoveryAndExpiry(t *testing.T) {
+func TestUDPGapRecoveryAndExpiry(t *testing.T) {
 	for _, recoverGap := range []bool{true, false} {
 		name := "expires"
 		if recoverGap {
@@ -373,7 +373,7 @@ func TestPolishUDPGapRecoveryAndExpiry(t *testing.T) {
 		}
 	})
 }
-func TestPolishUDPRetryExhaustionReachesReadersAndWriters(t *testing.T) {
+func TestUDPRetryExhaustionReachesReadersAndWriters(t *testing.T) {
 	s, now, p := unitUDP(t)
 	receiveOK(t, s, 7, 0, 0, 16, "readable-prefix")
 	if _, e := s.Write([]byte("lost")); e != nil {
@@ -420,7 +420,7 @@ func (p *immediateClosePacket) WriteTo(b []byte, a net.Addr) (int, error) {
 	}
 	return n, e
 }
-func TestPolishUDPDroppedCloseResponseRetriesWithLiveSibling(t *testing.T) {
+func TestUDPDroppedCloseResponseRetriesWithLiveSibling(t *testing.T) {
 	a, now, pa := unitUDP(t)
 	b, _, pb := unitUDP(t)
 	b.u.server = &Server{usage: map[string]*usage{"": {}}}
@@ -482,7 +482,7 @@ func TestPolishUDPDroppedCloseResponseRetriesWithLiveSibling(t *testing.T) {
 		t.Fatal("close disturbed sibling")
 	}
 }
-func TestPolishUDPImmediateCloseResponse(t *testing.T) {
+func TestUDPImmediateCloseResponse(t *testing.T) {
 	s, _, p := unitUDP(t)
 	s.u.pc = &immediateClosePacket{p, func() { receiveOK(t, s, 5, 0, 0, 0, "") }}
 	s.Close()

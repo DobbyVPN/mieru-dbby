@@ -24,40 +24,96 @@ type registry struct {
 	slot  int64
 	keys  [][3]mc.Key
 }
-type usagePoint struct {
-	at      int64 // minute start
-	last    int64 // latest occupied second, for prompt retirement
-	total   uint64
-	seconds [60]uint64 // exact expiry within each window's boundary minute
+
+// Each user retains at most 4 KiB of quota buckets, independent of the window.
+// A bucket keeps its first occupied second separately; subsequent seconds are
+// conservatively charged until the latest occupied second expires. Sparse
+// one/two-second buckets therefore expire exactly. Dense boundary buckets can
+// overcount for less than width seconds, but never expire traffic early.
+const quotaBucketCount = 128
+const maxTrackedUsers = 8192
+
+type usageBucket struct {
+	first, last      int64
+	firstBytes, rest uint64
 }
 type usage struct {
-	tracking  bool
-	retention int64
-	points    []usagePoint
-	up, down  uint64
+	current          bool
+	active           int
+	retention, width int64
+	buckets          *[quotaBucketCount]usageBucket
+	up, down         uint64
 }
 
 func (v *usage) configure(quotas []Quota) {
-	v.retention = 0
+	retention := int64(0)
 	for _, q := range quotas {
-		v.retention = max(v.retention, int64(q.Days)*86400)
+		retention = max(retention, int64(q.Days)*86400)
 	}
-	v.tracking = v.retention != 0
-	if !v.tracking {
-		v.points = nil
+	if retention == 0 {
+		v.retention, v.width, v.buckets = 0, 0, nil
+		return
+	}
+	// The extra slot covers the partial bucket at each end of the interval.
+	width := (retention + quotaBucketCount - 2) / (quotaBucketCount - 1)
+	if v.buckets != nil && v.width == width {
+		v.retention = retention
+		return
+	}
+	old := v.buckets
+	v.retention, v.width = retention, width
+	v.buckets = new([quotaBucketCount]usageBucket)
+	if old != nil {
+		for _, b := range old {
+			v.add(b.first, b.firstBytes)
+			v.add(b.last, b.rest)
+		}
+	}
+}
+
+func (v *usage) add(at int64, n uint64) {
+	if n == 0 {
+		return
+	}
+	slot := at / v.width
+	if at%v.width < 0 {
+		slot--
+	}
+	index := (slot%quotaBucketCount + quotaBucketCount) % quotaBucketCount
+	b := &v.buckets[index]
+	if b.firstBytes != 0 {
+		oldSlot := b.first / v.width
+		if b.first%v.width < 0 {
+			oldSlot--
+		}
+		if oldSlot > slot {
+			return // stale, out-of-order accounting cannot evict newer usage
+		}
+		if oldSlot != slot {
+			*b = usageBucket{}
+		}
+	}
+	if b.firstBytes == 0 {
+		*b = usageBucket{first: at, last: at, firstBytes: n}
+	} else if at == b.first {
+		b.firstBytes += n
+	} else if at < b.first {
+		b.rest += b.firstBytes
+		b.first, b.firstBytes = at, n
+	} else {
+		b.rest += n
+		b.last = max(b.last, at)
 	}
 }
 
 func (v *usage) prune(now int64) {
-	cutoff := now - v.retention
-	old := 0
-	for old < len(v.points) && v.points[old].last <= cutoff {
-		old++
+	if v.buckets == nil {
+		return
 	}
-	if old > 0 {
-		copy(v.points, v.points[old:])
-		clear(v.points[len(v.points)-old:])
-		v.points = v.points[:len(v.points)-old]
+	for i, b := range v.buckets {
+		if b.last <= now-v.retention {
+			v.buckets[i] = usageBucket{}
+		}
 	}
 }
 
@@ -135,7 +191,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, pattern: p, registry: g, r: newResources(cfg.Limits, true), usage: map[string]*usage{}, underlays: map[*underlay]bool{}, ready: make(chan struct{}), startupDone: make(chan struct{}), closedDone: make(chan struct{})}
 	for _, u := range g.users {
-		v := &usage{}
+		v := &usage{current: true}
 		v.configure(u.user.Quotas)
 		s.usage[u.user.Name] = v
 	}
@@ -151,15 +207,30 @@ func (s *Server) SetUsers(users []User) error {
 	if s.closed {
 		return ErrClosed
 	}
-	if len(s.usage)+len(g.users) > 8192 {
+	names := make(map[string]bool, len(g.users))
+	for _, u := range g.users {
+		names[u.user.Name] = true
+	}
+	count := len(names)
+	for name, v := range s.usage {
+		if !names[name] && v.active > 0 {
+			count++
+		}
+	}
+	if count > maxTrackedUsers {
 		return ErrCapacity
+	}
+	for name, v := range s.usage {
+		v.current = names[name]
+		if !v.current && v.active == 0 {
+			delete(s.usage, name)
+		}
 	}
 	for _, u := range g.users {
 		if s.usage[u.user.Name] == nil {
-			s.usage[u.user.Name] = &usage{}
+			s.usage[u.user.Name] = &usage{current: true}
 		}
-		v := s.usage[u.user.Name]
-		v.configure(u.user.Quotas)
+		s.usage[u.user.Name].configure(u.user.Quotas)
 	}
 	s.registry = g
 	return nil
@@ -508,6 +579,32 @@ func (s *Server) quotaOK(u User) bool {
 func (s *Server) quotaOKAt(u User, at time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.quotaOKLocked(u, at.Unix())
+}
+
+// admitUsage pins the identity before publishing a session. SetUsers cannot
+// remove its counters between quota admission and session registration.
+func (s *Server) admitUsage(u User) *usage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.usage[u.Name]
+	if v == nil || !v.current || !s.quotaOKLocked(u, time.Now().Unix()) {
+		return nil
+	}
+	v.active++
+	return v
+}
+
+func (s *Server) releaseUsage(name string, v *usage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v.active--
+	if !v.current && v.active == 0 {
+		delete(s.usage, name)
+	}
+}
+
+func (s *Server) quotaOKLocked(u User, now int64) bool {
 	v := s.usage[u.Name]
 	if v == nil {
 		return false
@@ -515,21 +612,17 @@ func (s *Server) quotaOKAt(u User, at time.Time) bool {
 	if len(u.Quotas) == 0 {
 		return true
 	}
-	now := at.Unix()
 	v.prune(now)
 	for _, q := range u.Quotas {
 		var n uint64
 		cutoff := now - int64(q.Days)*86400
-		for i := range v.points {
-			p := &v.points[i]
-			if p.at > cutoff && p.at+59 <= now {
-				n += p.total
-			} else if p.at+59 > cutoff && p.at <= now {
-				// Only boundary minutes need second-resolution examination.
-				for second, bytes := range p.seconds {
-					if when := p.at + int64(second); when > cutoff && when <= now {
-						n += bytes
-					}
+		if v.buckets != nil {
+			for _, b := range v.buckets {
+				if b.first > cutoff && b.first <= now {
+					n += b.firstBytes
+				}
+				if b.last > cutoff && b.first <= now {
+					n += b.rest
 				}
 			}
 		}
@@ -551,22 +644,12 @@ func (s *Server) accountAt(name string, up, down int, at time.Time) {
 	}
 	v.up += uint64(up)
 	v.down += uint64(down)
-	if !v.tracking {
+	if v.buckets == nil {
 		return
 	}
 	now := at.Unix()
 	v.prune(now)
-	minute := now - (now%60+60)%60
-	i := sort.Search(len(v.points), func(i int) bool { return v.points[i].at >= minute })
-	if i == len(v.points) || v.points[i].at != minute {
-		v.points = append(v.points, usagePoint{})
-		copy(v.points[i+1:], v.points[i:])
-		v.points[i] = usagePoint{at: minute}
-	}
-	n := uint64(up) + uint64(down)
-	v.points[i].last = max(v.points[i].last, now)
-	v.points[i].total += n
-	v.points[i].seconds[now-minute] += n
+	v.add(now, uint64(up)+uint64(down))
 }
 func (s *Server) Metrics() Metrics {
 	s.mu.Lock()

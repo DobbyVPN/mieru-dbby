@@ -244,6 +244,9 @@ func (r *resources) track(s *session) { r.all.Store(s, struct{}{}) }
 func (r *resources) releaseSession(s *session) {
 	if _, ok := r.all.LoadAndDelete(s); ok {
 		r.sessions.Add(-1)
+		if s.usage != nil {
+			s.u.server.releaseUsage(s.user.Name, s.usage)
+		}
 	}
 }
 func (r *resources) discardAll() {

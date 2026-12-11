@@ -25,7 +25,7 @@ import (
 	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 )
 
-func polishWait(t *testing.T, ready func() bool) {
+func hardeningWait(t *testing.T, ready func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
 	for !ready() {
@@ -35,7 +35,7 @@ func polishWait(t *testing.T, ready func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 }
-func polishServer(t *testing.T, cfg ServerConfig) *Server {
+func hardeningServer(t *testing.T, cfg ServerConfig) *Server {
 	t.Helper()
 	if len(cfg.Users) == 0 {
 		cfg.Users = []User{{Name: "alice", Password: "test-only", AllowLoopbackIP: true}}
@@ -86,9 +86,9 @@ func (l *authDeadlineListener) Accept() (net.Conn, error) {
 	l.accepted <- wrapped
 	return wrapped, nil
 }
-func TestPolishAbsoluteTCPAuthenticationDeadline(t *testing.T) {
+func TestAbsoluteTCPAuthenticationDeadline(t *testing.T) {
 	accepted := make(chan *authDeadlineConn, 1)
-	s := polishServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Limits: Limits{MaxUnderlays: 1}, Transport: Transport{StreamListen: func(ctx context.Context, n, a string) (net.Listener, error) {
+	s := hardeningServer(t, ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Limits: Limits{MaxUnderlays: 1}, Transport: Transport{StreamListen: func(ctx context.Context, n, a string) (net.Listener, error) {
 		l, e := (&net.ListenConfig{}).Listen(ctx, n, "127.0.0.1:0")
 		if e != nil {
 			return nil, e
@@ -107,7 +107,7 @@ func TestPolishAbsoluteTCPAuthenticationDeadline(t *testing.T) {
 			}
 			defer c.Close()
 			wrapped := <-accepted
-			polishWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.pendingHandshakes == 1 })
+			hardeningWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.pendingHandshakes == 1 })
 			if kind == "partial-header" {
 				if _, e = c.Write(make([]byte, 31)); e != nil {
 					t.Fatal(e)
@@ -132,7 +132,7 @@ func TestPolishAbsoluteTCPAuthenticationDeadline(t *testing.T) {
 				t.Fatalf("authentication deadline did not close socket: %v", e)
 			}
 			<-stopped
-			polishWait(t, func() bool {
+			hardeningWait(t, func() bool {
 				s.mu.Lock()
 				defer s.mu.Unlock()
 				return s.pendingHandshakes == 0 && len(s.underlays) == 0
@@ -146,39 +146,39 @@ func TestPolishAbsoluteTCPAuthenticationDeadline(t *testing.T) {
 	}
 }
 
-type polishEgressPacket struct {
+type hardeningEgressPacket struct {
 	readStarted, writeStarted, closeStarted, closed, release chan struct{}
 	readOnce, writeOnce, closeOnce                           sync.Once
 }
 
-func newPolishEgressPacket() *polishEgressPacket {
-	return &polishEgressPacket{readStarted: make(chan struct{}), writeStarted: make(chan struct{}), closeStarted: make(chan struct{}), closed: make(chan struct{}), release: make(chan struct{})}
+func newHardeningEgressPacket() *hardeningEgressPacket {
+	return &hardeningEgressPacket{readStarted: make(chan struct{}), writeStarted: make(chan struct{}), closeStarted: make(chan struct{}), closed: make(chan struct{}), release: make(chan struct{})}
 }
-func (p *polishEgressPacket) ReadFrom([]byte) (int, net.Addr, error) {
+func (p *hardeningEgressPacket) ReadFrom([]byte) (int, net.Addr, error) {
 	p.readOnce.Do(func() { close(p.readStarted) })
 	<-p.closed
 	return 0, nil, net.ErrClosed
 }
-func (p *polishEgressPacket) WriteTo([]byte, net.Addr) (int, error) {
+func (p *hardeningEgressPacket) WriteTo([]byte, net.Addr) (int, error) {
 	p.writeOnce.Do(func() { close(p.writeStarted) })
 	<-p.closed
 	return 0, net.ErrClosed
 }
-func (p *polishEgressPacket) Close() error {
+func (p *hardeningEgressPacket) Close() error {
 	p.closeOnce.Do(func() { close(p.closeStarted); <-p.release; close(p.closed) })
 	return nil
 }
-func (p *polishEgressPacket) LocalAddr() net.Addr {
+func (p *hardeningEgressPacket) LocalAddr() net.Addr {
 	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}
 }
-func (*polishEgressPacket) SetDeadline(time.Time) error      { return nil }
-func (*polishEgressPacket) SetReadDeadline(time.Time) error  { return nil }
-func (*polishEgressPacket) SetWriteDeadline(time.Time) error { return nil }
-func TestPolishSessionEgressCancellationRetainsPermit(t *testing.T) {
+func (*hardeningEgressPacket) SetDeadline(time.Time) error      { return nil }
+func (*hardeningEgressPacket) SetReadDeadline(time.Time) error  { return nil }
+func (*hardeningEgressPacket) SetWriteDeadline(time.Time) error { return nil }
+func TestSessionEgressCancellationRetainsPermit(t *testing.T) {
 	for _, blocked := range []string{"DNS", "ReadFrom", "WriteTo", "TCP-dial"} {
 		t.Run(blocked, func(t *testing.T) {
 			c, _, _ := unitUDP(t)
-			pc := newPolishEgressPacket()
+			pc := newHardeningEgressPacket()
 			var releaseOnce sync.Once
 			release := func() { releaseOnce.Do(func() { close(pc.release) }) }
 			defer release()
@@ -208,7 +208,7 @@ func TestPolishSessionEgressCancellationRetainsPermit(t *testing.T) {
 			if blocked == "TCP-dial" {
 				cmd = 1
 			}
-			request, e := socks.Request(cmd, Addr{Host: "0.0.0.0", Port: 80})
+			request, e := socks.Request(cmd, Addr{Host: "198.18.0.1", Port: 80})
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -288,7 +288,7 @@ func TestPolishSessionEgressCancellationRetainsPermit(t *testing.T) {
 		})
 	}
 }
-func TestPolishNoQuotaOverflowAdmission(t *testing.T) {
+func TestNoQuotaOverflowAdmission(t *testing.T) {
 	user := User{Name: "alice", Password: "test-only"}
 	s, e := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{user}})
 	if e != nil {
@@ -303,7 +303,7 @@ func TestPolishNoQuotaOverflowAdmission(t *testing.T) {
 		}
 	}
 	v := s.usage[user.Name]
-	if len(v.points) != 0 || v.up != 4098 || v.down != 8196 {
+	if v.bucketCount() != 0 || v.up != 4098 || v.down != 8196 {
 		t.Fatalf("no-quota sample retention or broken totals: %+v", v)
 	}
 	if !s.quotaOK(user) {
@@ -323,11 +323,11 @@ func TestPolishNoQuotaOverflowAdmission(t *testing.T) {
 	if e = s.SetUsers([]User{user}); e != nil {
 		t.Fatal(e)
 	}
-	if !s.quotaOK(user) || len(v.points) != 0 {
+	if !s.quotaOK(user) || v.bucketCount() != 0 {
 		t.Fatal("removing quota did not clear retention/lockout")
 	}
 }
-func TestPolishSharedPayloadBudgetWakesTCPIntake(t *testing.T) {
+func TestSharedPayloadBudgetWakesTCPIntake(t *testing.T) {
 	a, _, _ := unitUDP(t)
 	r := a.u.r
 	r.maxBytes = 4
@@ -352,7 +352,7 @@ func TestPolishSharedPayloadBudgetWakesTCPIntake(t *testing.T) {
 	if _, e = writer.Write(frame); e != nil {
 		t.Fatal(e)
 	}
-	polishWait(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.recv == 1 })
+	hardeningWait(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.recv == 1 })
 	b.mu.Lock()
 	blocked := b.inBytes == 0
 	b.mu.Unlock()
@@ -368,7 +368,7 @@ func TestPolishSharedPayloadBudgetWakesTCPIntake(t *testing.T) {
 		t.Fatalf("other session did not wake TCP intake: %q %v", got, e)
 	}
 }
-func TestPolishUpstreamIPCacheBoundAndActivePins(t *testing.T) {
+func TestUpstreamIPCacheBoundAndActivePins(t *testing.T) {
 	var answer atomic.Uint32
 	var peersMu sync.Mutex
 	var peers []net.Conn
@@ -441,7 +441,7 @@ func TestPolishUpstreamIPCacheBoundAndActivePins(t *testing.T) {
 		t.Fatal("retired address remained pinned", ips, e)
 	}
 }
-func TestPolishREADMECommandsPolicyAndMeasurements(t *testing.T) {
+func TestREADMECommandsPolicyAndMeasurements(t *testing.T) {
 	content, e := os.ReadFile("README.md")
 	if e != nil {
 		t.Fatal(e)
@@ -495,17 +495,17 @@ func TestPolishREADMECommandsPolicyAndMeasurements(t *testing.T) {
 	}
 }
 
-type polishEgressStream struct {
+type hardeningEgressStream struct {
 	net.Conn
 	writing chan struct{}
 	once    sync.Once
 }
 
-func (c *polishEgressStream) Write(b []byte) (int, error) {
+func (c *hardeningEgressStream) Write(b []byte) (int, error) {
 	c.once.Do(func() { close(c.writing) })
 	return c.Conn.Write(b)
 }
-func TestPolishTCPEgressTailDrainAndHardCancellation(t *testing.T) {
+func TestTCPEgressTailDrainAndHardCancellation(t *testing.T) {
 	for _, drain := range []bool{true, false} {
 		name := "clean-tail-drain"
 		if !drain {
@@ -516,7 +516,7 @@ func TestPolishTCPEgressTailDrainAndHardCancellation(t *testing.T) {
 			out, peer := net.Pipe()
 			defer out.Close()
 			defer peer.Close()
-			wrapped := &polishEgressStream{Conn: out, writing: make(chan struct{})}
+			wrapped := &hardeningEgressStream{Conn: out, writing: make(chan struct{})}
 			srv := &Server{usage: map[string]*usage{"": {}}, cfg: ServerConfig{Transport: Transport{EgressDialer: func(context.Context, string, string) (net.Conn, error) { return wrapped, nil }}}}
 			c.u.server = srv
 			c.proxyActive = true
