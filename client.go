@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	mc "github.com/DobbyVPN/mieru-dbby/cipher"
+	"github.com/DobbyVPN/mieru-dbby/internal/lifecycle"
 	"github.com/DobbyVPN/mieru-dbby/internal/socks"
 	"github.com/DobbyVPN/mieru-dbby/model"
 	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
@@ -31,6 +32,7 @@ type Client struct {
 	endpoints   []binding
 	ips         map[string]net.IP
 	closed      bool
+	draining    bool
 	pending     int
 	life        context.Context
 	cancel      context.CancelFunc
@@ -90,7 +92,7 @@ func (c *Client) UpstreamIPsContext(ctx context.Context) ([]net.IP, error) {
 		}
 	}
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.draining {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
@@ -104,7 +106,7 @@ retry:
 		return nil, e
 	}
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.draining {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
@@ -168,7 +170,7 @@ retry:
 		close(c.changed)
 		c.changed = make(chan struct{})
 		c.workers.Done()
-		if e != nil || c.closed {
+		if e != nil || c.closed || c.draining {
 			if u != nil {
 				u.stop()
 			}
@@ -223,7 +225,7 @@ retry:
 func (c *Client) connect(ctx context.Context) (*underlay, error) {
 	ctx, cancel := operation(ctx, c.cfg.Limits.DialTimeout)
 	defer cancel()
-	stop := context.AfterFunc(c.life, cancel)
+	stop := lifecycle.AfterFunc(c.life, cancel)
 	defer stop()
 	i, e := trafficpattern.Uniform(len(c.endpoints))
 	if e != nil {
@@ -297,7 +299,7 @@ func (c *Client) proxy(ctx context.Context, cmd byte, a Addr, deferHandshake boo
 		return nil, e
 	}
 	p := &proxyConn{session: s, ctx: ctx, pending: request, timeout: c.cfg.Limits.HandshakeTimeout}
-	p.stop = context.AfterFunc(ctx, func() {
+	p.stop = lifecycle.AfterFunc(ctx, func() {
 		p.state.Lock()
 		defer p.state.Unlock()
 		if !p.finished {
@@ -486,6 +488,7 @@ func (c *Client) Close() error {
 }
 func (c *Client) Shutdown(ctx context.Context) error {
 	c.mu.Lock()
+	c.draining = true
 	var ss []*session
 	for _, u := range c.underlays {
 		u.mu.Lock()
@@ -495,7 +498,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 		u.mu.Unlock()
 	}
 	c.mu.Unlock()
-	stop := context.AfterFunc(ctx, func() {
+	stop := lifecycle.AfterFunc(ctx, func() {
 		c.mu.Lock()
 		us := append([]*underlay(nil), c.underlays...)
 		c.mu.Unlock()
@@ -510,6 +513,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 		}
 		s.Close()
 	}
+	waitSessions(ctx, ss)
 	c.Close()
 	return ctx.Err()
 }

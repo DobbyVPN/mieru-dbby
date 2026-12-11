@@ -139,18 +139,18 @@ func (s *Stream) Encode(m Metadata, body, pre, post []byte, p byte) ([]byte, err
 }
 func (s *Stream) Read(r io.Reader, onBlock func([]byte, bool) error) (Segment, error) {
 	var seg Segment
-	if !s.Started {
-		if _, e := io.ReadFull(r, s.Nonce[:]); e != nil {
+	initial := !s.Started
+	var prefix []byte
+	if initial {
+		prefix = make([]byte, 24)
+		if _, e := io.ReadFull(r, prefix); e != nil {
 			return seg, e
 		}
 		if onBlock != nil {
-			if e := onBlock(s.Nonce[:], true); e != nil {
+			if e := onBlock(prefix, true); e != nil {
 				return seg, e
 			}
 		}
-		s.Started = true
-	} else {
-		s.Nonce = mc.Inc(s.Nonce)
 	}
 	b := make([]byte, 48)
 	if _, e := io.ReadFull(r, b); e != nil {
@@ -161,7 +161,7 @@ func (s *Stream) Read(r io.Reader, onBlock func([]byte, bool) error) (Segment, e
 			return seg, e
 		}
 	}
-	v, e := s.AEAD.Open(nil, s.Nonce[:], b, nil)
+	v, e := mc.OpenImplicit(s.AEAD, &s.Nonce, &s.Started, append(prefix, b...))
 	if e != nil {
 		return seg, e
 	}
@@ -178,11 +178,12 @@ func (s *Stream) Read(r io.Reader, onBlock func([]byte, bool) error) (Segment, e
 		return seg, e
 	}
 	if m.Length > 0 {
-		s.Nonce = mc.Inc(s.Nonce)
-		v, e = openBody(s.AEAD, s.Nonce, m, b[int(m.Prefix):n-int(m.Suffix)])
+		candidate := mc.Inc(s.Nonce)
+		v, e = openBody(s.AEAD, candidate, m, b[int(m.Prefix):n-int(m.Suffix)])
 		if e != nil {
 			return seg, e
 		}
+		s.Nonce = candidate
 		if onBlock != nil {
 			body := b[int(m.Prefix) : n-int(m.Suffix)]
 			if m.Low() {

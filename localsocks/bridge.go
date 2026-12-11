@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	mieru "github.com/DobbyVPN/mieru-dbby"
+	"github.com/DobbyVPN/mieru-dbby/internal/lifecycle"
 	"github.com/DobbyVPN/mieru-dbby/internal/socks"
 	"github.com/DobbyVPN/mieru-dbby/internal/wire"
 	"io"
@@ -36,6 +37,7 @@ type Bridge struct {
 	ready, done    chan struct{}
 	wg             sync.WaitGroup
 	once           sync.Once
+	watchDone      chan struct{}
 }
 
 func New(ctx context.Context, c *mieru.Client, o Options) (*Bridge, error) {
@@ -91,8 +93,12 @@ func New(ctx context.Context, c *mieru.Client, o Options) (*Bridge, error) {
 		return nil, e
 	}
 	life, cancel := context.WithCancel(ctx)
-	b := &Bridge{ctx: life, cancel: cancel, client: c, opts: o, listener: l, conns: map[net.Conn]bool{}, ready: make(chan struct{}), done: make(chan struct{})}
-	context.AfterFunc(life, func() { b.Close() })
+	b := &Bridge{ctx: life, cancel: cancel, client: c, opts: o, listener: l, conns: map[net.Conn]bool{}, ready: make(chan struct{}), done: make(chan struct{}), watchDone: make(chan struct{})}
+	go func() {
+		defer close(b.watchDone)
+		<-life.Done()
+		b.close()
+	}()
 	return b, nil
 }
 func (b *Bridge) Addr() net.Addr { return b.listener.Addr() }
@@ -138,7 +144,7 @@ func (b *Bridge) WaitReady(ctx context.Context) error {
 		return nil
 	}
 }
-func (b *Bridge) Close() error {
+func (b *Bridge) close() {
 	b.once.Do(func() {
 		b.mu.Lock()
 		b.closed = true
@@ -152,6 +158,10 @@ func (b *Bridge) Close() error {
 		close(b.done)
 	})
 	<-b.done
+}
+func (b *Bridge) Close() error {
+	b.close()
+	<-b.watchDone
 	return nil
 }
 func (b *Bridge) CloseContext(ctx context.Context) error {
@@ -273,7 +283,7 @@ func (b *Bridge) handle(c net.Conn) {
 			return
 		}
 		defer out.Close()
-		stop := context.AfterFunc(ctx, func() { out.Close(); c.Close() })
+		stop := lifecycle.AfterFunc(ctx, func() { out.Close(); c.Close() })
 		defer stop()
 		a, _ := socks.ParseAddr(c.LocalAddr().String())
 		if reply(c, 0, a) != nil {
@@ -322,7 +332,7 @@ func (b *Bridge) associate(ctx context.Context, c net.Conn) {
 	}
 	var once sync.Once
 	end := func() { once.Do(func() { c.Close(); relay.Close(); remote.Close() }) }
-	stop := context.AfterFunc(ctx, end)
+	stop := lifecycle.AfterFunc(ctx, end)
 	defer stop()
 	var mu sync.Mutex
 	var owner net.Addr

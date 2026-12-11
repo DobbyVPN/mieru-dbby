@@ -37,6 +37,7 @@ type underlay struct {
 	mtu, recvLimit           int
 	pattern                  trafficpattern.Pattern
 	created, last            time.Time
+	clock                    func() time.Time
 	disabledAt               time.Time
 	sentBytes, receivedBytes atomic.Uint64
 	mu                       sync.Mutex
@@ -44,6 +45,7 @@ type underlay struct {
 	sessions                 map[sessionID]*session
 	closed                   bool
 	handshaking              bool
+	admission                chan struct{}
 	done                     chan struct{}
 	sendCipher, recvCipher   wire.Stream
 	failedPeers              map[string]bool
@@ -51,7 +53,7 @@ type underlay struct {
 
 func makeUnderlay(ctx context.Context, r *resources, p trafficpattern.Pattern, mtu, limit int, legacy bool) *underlay {
 	ctx, cancel := context.WithCancel(ctx)
-	return &underlay{ctx: ctx, cancel: cancel, r: r, mtu: mtu, recvLimit: limit, pattern: p, legacy: legacy, created: time.Now(), last: time.Now(), sessions: map[sessionID]*session{}, nonceRewrite: p.NonceRewriter(), done: make(chan struct{}), failedPeers: map[string]bool{}}
+	return &underlay{clock: time.Now, ctx: ctx, cancel: cancel, r: r, mtu: mtu, recvLimit: limit, pattern: p, legacy: legacy, created: time.Now(), last: time.Now(), sessions: map[sessionID]*session{}, nonceRewrite: p.NonceRewriter(), done: make(chan struct{}), failedPeers: map[string]bool{}}
 }
 func (u *underlay) sid(id uint32, peer net.Addr) sessionID {
 	v := sessionID{id: id}
@@ -93,7 +95,6 @@ func (u *underlay) stop() {
 	}
 	for _, s := range ss {
 		s.abort(ErrClosed)
-		s.discard()
 	}
 }
 func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
@@ -106,7 +107,7 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 	u.last = time.Now()
 	u.mu.Unlock()
 	s.mu.Lock()
-	if s.closed {
+	if s.closed && m.Type != 5 {
 		s.mu.Unlock()
 		return ErrClosed
 	}
@@ -118,9 +119,12 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 	if s.inBytes+s.outBytes >= u.recvLimit {
 		m.Window = 0
 	}
+	if m.Type == 4 {
+		s.closeAttempted = true
+	}
 	wd := s.wd
 	s.mu.Unlock()
-	m.Timestamp = uint32(time.Now().Unix() / 60)
+	m.Timestamp = uint32(u.clock().Unix() / 60)
 	m.Length = uint16(len(b))
 	if m.Type >= 10 {
 		m.Mode = byte(u.pattern.Mode)
@@ -177,10 +181,26 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 			return wire.ErrProtocol
 		}
 		_ = u.pc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		s.mu.Lock()
+		sentAt := s.clock()
+		if o := s.out[m.Seq]; o != nil && m.Type != 8 && m.Type != 9 {
+			o.last = sentAt
+		}
+		s.heartbeat = sentAt.Add(s.idleInterval)
+		s.mu.Unlock()
 		nbytes, e := u.pc.WriteTo(v, s.peer)
 		u.sentBytes.Add(uint64(nbytes))
 		if e == nil && nbytes != len(v) {
 			e = io.ErrShortWrite
+		}
+		if e == nil && (m.Type == 2 || m.Type == 4) {
+			s.mu.Lock()
+			if m.Type == 2 {
+				s.openSent = true
+			} else {
+				s.closeSent = true
+			}
+			s.mu.Unlock()
 		}
 		return e
 	}
@@ -216,7 +236,8 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 			}
 			n := min(len(v), a+x)
 			if e = wire.WriteFull(u.conn, v[:n]); e != nil {
-				u.stop()
+				u.cancel()
+				u.conn.Close()
 				return e
 			}
 			v = v[n:]
@@ -234,11 +255,30 @@ func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 				}
 			}
 		}
+		if m.Type == 2 || m.Type == 4 {
+			s.mu.Lock()
+			if m.Type == 2 {
+				s.openSent = true
+			} else {
+				s.closeSent = true
+			}
+			s.mu.Unlock()
+		}
 		return nil
 	}
 	e = wire.WriteFull(u.conn, v)
 	if e != nil {
-		u.stop()
+		u.cancel()
+		u.conn.Close()
+	}
+	if e == nil && (m.Type == 2 || m.Type == 4) {
+		s.mu.Lock()
+		if m.Type == 2 {
+			s.openSent = true
+		} else {
+			s.closeSent = true
+		}
+		s.mu.Unlock()
 	}
 	return e
 }
@@ -448,7 +488,31 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 		return wire.ErrProtocol
 	}
 	if s == nil && m.Type == 2 && u.server != nil {
-		if u.closed || u.ctx.Err() != nil || !u.r.admit() {
+		u.server.mu.Lock()
+		draining := u.server.draining
+		u.server.mu.Unlock()
+		if u.closed || u.ctx.Err() != nil || draining {
+			u.mu.Unlock()
+			return nil
+		}
+		if u.admission == nil {
+			u.admission = make(chan struct{}, u.server.cfg.Limits.AcceptBacklog)
+		}
+		handedOff := false
+		if u.udp {
+			select {
+			case u.admission <- struct{}{}:
+			default:
+				u.mu.Unlock()
+				return nil
+			}
+			defer func() {
+				if !handedOff {
+					<-u.admission
+				}
+			}()
+		}
+		if !u.r.admit() {
 			u.mu.Unlock()
 			return nil
 		}
@@ -472,22 +536,28 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 			u.r.wg.Add(1)
 			go s.run()
 		}
-		s.mu.Lock()
-		reply, e := s.next(3)
-		s.mu.Unlock()
-		if e == nil {
-			e = s.enqueue(reply, nil, nil)
-		}
+		e := s.queue(3, 0, nil)
 		if e != nil {
 			s.abort(e)
 			return e
 		}
 		u.r.wg.Add(1)
-		go func() { defer u.r.wg.Done(); u.server.proxy(s) }()
+		handedOff = true
+		go func() {
+			defer u.r.wg.Done()
+			if u.udp {
+				<-u.admission
+			}
+			u.server.proxy(s)
+		}()
 		return nil
 	}
 	u.mu.Unlock()
 	if s == nil {
+		if u.udp && m.Type == 4 {
+			tmp := newSession(u, m.ID, peer, key, user)
+			return u.send(tmp, wire.Metadata{Type: 5, ID: m.ID}, nil)
+		}
 		if m.Type >= 6 {
 			tmp := newSession(u, m.ID, peer, key, user)
 			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Seq: m.Ack}, nil)

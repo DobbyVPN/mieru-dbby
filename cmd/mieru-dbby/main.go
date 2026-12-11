@@ -9,6 +9,7 @@ import (
 	"fmt"
 	mieru "github.com/DobbyVPN/mieru-dbby"
 	"github.com/DobbyVPN/mieru-dbby/internal/configio"
+	"github.com/DobbyVPN/mieru-dbby/internal/lifecycle"
 	"github.com/DobbyVPN/mieru-dbby/localsocks"
 	"io"
 	"os"
@@ -71,7 +72,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	defer f.Close()
 	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
-	stopStartup := context.AfterFunc(ctx, cancel)
+	stopStartup := lifecycle.AfterFunc(ctx, cancel)
 	defer stopStartup()
 	var closeAll func()
 	var graceful func(context.Context) error
@@ -112,7 +113,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		}
 		closeAll = func() { b.Close(); c.Close() }
 		graceful = func(ctx context.Context) error {
-			stop := context.AfterFunc(ctx, func() { c.Close() })
+			stop := lifecycle.AfterFunc(ctx, func() { c.Close() })
 			defer stop()
 			b.Close()
 			return c.Shutdown(ctx)

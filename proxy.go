@@ -3,6 +3,7 @@ package mierudbby
 import (
 	"context"
 	"errors"
+	"github.com/DobbyVPN/mieru-dbby/internal/lifecycle"
 	"github.com/DobbyVPN/mieru-dbby/internal/socks"
 	"io"
 	"net"
@@ -101,7 +102,7 @@ func (s *Server) proxy(c *session) {
 	defer c.Close()
 	ctx, cancel := context.WithCancel(c.u.ctx)
 	defer cancel()
-	stop := context.AfterFunc(ctx, func() { c.abort(ErrClosed) })
+	stop := lifecycle.AfterFunc(ctx, func() { c.abort(ErrClosed) })
 	defer stop()
 	c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	cmd, dst, e := socks.ReadRequest(c)
@@ -145,7 +146,7 @@ func (s *Server) connectProxy(ctx context.Context, c *session, dst Addr) {
 		return
 	}
 	defer out.Close()
-	stop := context.AfterFunc(ctx, func() { out.Close() })
+	stop := lifecycle.AfterFunc(ctx, func() { out.Close() })
 	defer stop()
 	a, e := socks.ParseAddr(out.LocalAddr().String())
 	if e != nil {
@@ -168,7 +169,7 @@ func (s *Server) udpProxy(ctx context.Context, c *session) {
 		return
 	}
 	defer pc.Close()
-	stop := context.AfterFunc(ctx, func() { pc.Close() })
+	stop := lifecycle.AfterFunc(ctx, func() { pc.Close() })
 	defer stop()
 	_, port, _ := net.SplitHostPort(pc.LocalAddr().String())
 	var n int

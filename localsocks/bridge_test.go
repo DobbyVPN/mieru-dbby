@@ -122,3 +122,32 @@ func TestCloseBeforeOpenAndNoAuth(t *testing.T) {
 		t.Fatal(h, e)
 	}
 }
+
+func TestRepeatedCancellationAndClose(t *testing.T) {
+	c := client(t)
+	for generation := 0; generation < 100; generation++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		b, e := New(ctx, c, Options{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		address := b.Addr().String()
+		if generation%2 != 0 {
+			if e = b.Open(); e != nil {
+				t.Fatal(e)
+			}
+		}
+		cancel()
+		b.Close()
+		select {
+		case <-b.watchDone:
+		default:
+			t.Fatal("cancellation worker survived Close")
+		}
+		l, e := net.Listen("tcp", address)
+		if e != nil {
+			t.Fatal("generation retained socket", e)
+		}
+		l.Close()
+	}
+}

@@ -28,8 +28,20 @@ func Credential(username, password, hashed string) (Key, error) {
 		copy(h[:], b)
 		return h, nil
 	}
-	return sha256.Sum256([]byte(password + "\x00" + username)), nil
+	return credentialBytes([]byte(username), []byte(password)), nil
 }
+
+// credentialBytes reads both views without appending into caller capacity.
+func credentialBytes(username, password []byte) Key {
+	h := sha256.New()
+	h.Write(password)
+	h.Write([]byte{0})
+	h.Write(username)
+	var out Key
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 func Slot(t time.Time) int64 {
 	s := t.Unix()
 	q := s / 120

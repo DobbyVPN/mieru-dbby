@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"errors"
 	mc "github.com/DobbyVPN/mieru-dbby/cipher"
+	"github.com/DobbyVPN/mieru-dbby/internal/lifecycle"
 	"github.com/DobbyVPN/mieru-dbby/model"
 	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 	"net"
@@ -57,6 +58,7 @@ type Server struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	closed, serving   bool
+	draining          bool
 	pendingHandshakes int
 	ready             chan struct{}
 	readyOnce         sync.Once
@@ -186,8 +188,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.serving = true
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	s.mu.Unlock()
-	stop := context.AfterFunc(s.ctx, func() { s.closeSockets() })
-	defer stop()
 	ports, _ := model.ExpandPorts(s.cfg.Ports)
 	var ls []net.Listener
 	var ps []net.PacketConn
@@ -256,6 +256,12 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.workers.Add(1)
 		go s.serveUnderlay(u)
 	}
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		<-s.ctx.Done()
+		s.closeSockets()
+	}()
 	s.mu.Unlock()
 	s.startupOnce.Do(func() { close(s.startupDone) })
 	s.readyOnce.Do(func() { close(s.ready) })
@@ -280,7 +286,7 @@ func (s *Server) accept(l net.Listener) {
 				tcpN++
 			}
 		}
-		if s.closed || tcpN >= s.cfg.Limits.MaxUnderlays || s.pendingHandshakes >= 256 {
+		if s.closed || s.draining || tcpN >= s.cfg.Limits.MaxUnderlays || s.pendingHandshakes >= 256 {
 			s.mu.Unlock()
 			c.Close()
 			continue
@@ -373,6 +379,7 @@ func (s *Server) Listeners() []ListenerAddress {
 }
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
+	s.draining = true
 	ls := append([]net.Listener(nil), s.listeners...)
 	us := make([]*underlay, 0, len(s.underlays))
 	for u := range s.underlays {
@@ -392,7 +399,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for _, l := range ls {
 		l.Close()
 	}
-	stop := context.AfterFunc(ctx, func() { s.closeSockets() })
+	stop := lifecycle.AfterFunc(ctx, func() { s.closeSockets() })
 	defer stop()
 	for _, v := range ss {
 		if ctx.Err() != nil {
@@ -400,6 +407,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 		v.Close()
 	}
+	waitSessions(ctx, ss)
 	e := s.Close()
 	if ctx.Err() != nil {
 		return ctx.Err()

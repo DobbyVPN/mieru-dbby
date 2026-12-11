@@ -83,3 +83,29 @@ func TestShortWrites(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestStreamAuthenticationFailureDoesNotCommitNonce(t *testing.T) {
+	a, _ := mc.New(hx("79f348e6c86a1a75b0ab525e60768912c92b692ccff59009272e5de9d1537a94"))
+	valid := hx("000102030405060708090a0b0c0d0e0f101112131415ffff3f8604b4e6fc798178e0446d76c1e23802bdc13dff95ed19b2b171ae43ff55372968a1188860fe90e9af94a4e07c5148cdb3c5b26b3a4d443447989a50927e8379c37ea55a")
+	bad := append([]byte(nil), valid...)
+	bad[71] ^= 1
+	s := Stream{AEAD: a}
+	if _, e := s.Read(bytes.NewReader(bad), nil); e == nil || s.Started || s.Nonce != (mc.Nonce{}) {
+		t.Fatal("failed initial metadata committed state", e)
+	}
+	if _, e := s.Read(bytes.NewReader(valid), nil); e != nil {
+		t.Fatal(e)
+	}
+	last := s.Nonce
+	ack := hx("d64bcbefd76989e64d8b336938be45a7d07b0b86b8bbc3729072125968f8a7d3a0afbec1e6dff00c0323413253db4ce5")
+	bad = append([]byte(nil), ack...)
+	bad[len(bad)-1] ^= 1
+	if _, e := s.Read(bytes.NewReader(bad), nil); e == nil || s.Nonce != last {
+		t.Fatal("failed subsequent metadata committed state", e)
+	}
+	if _, e := s.Read(bytes.NewReader(ack), nil); e != nil || s.Nonce != mc.Inc(last) {
+		t.Fatal("cipher-level retry failed", e)
+	}
+	// Transport still disposes of a stream after authentication failure; this
+	// test exercises state ownership without allowing a live TCP retry.
+}

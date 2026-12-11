@@ -15,7 +15,7 @@ func TestProvenance(t *testing.T) {
 	if e = json.Unmarshal(b, &v); e != nil {
 		t.Fatal(e)
 	}
-	if v["schema_version"] != float64(1) || v["project"] != "enfein/mieru" || v["baseline_tag"] != "v3.40.0" || v["spec_version"] != "1.0" {
+	if v["schema_version"] != float64(1) || v["project"] != "enfein/mieru" || v["baseline_tag"] != "v3.40.0" || v["spec_version"] != "1.1" {
 		t.Fatal("wrong artifact identity")
 	}
 	ds, ok := v["intentional_wire_deviations"].([]any)

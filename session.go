@@ -19,7 +19,6 @@ type outgoing struct {
 	b              []byte
 	last           time.Time
 	attempts, dups int
-	handed         chan struct{}
 }
 type session struct {
 	nonceRewrite                                  func([]byte) error
@@ -29,11 +28,13 @@ type session struct {
 	key                                           mc.Key
 	user                                          User
 	mu                                            sync.Mutex
+	outputMu                                      sync.Mutex
 	writeMu                                       sync.Mutex
 	changed                                       chan struct{}
 	wake                                          chan struct{}
 	done                                          chan struct{}
 	closed, closing, opened, established, seenLow bool
+	discarding                                    bool
 	err                                           error
 	send, recv                                    uint32
 	incoming                                      [][]byte
@@ -48,11 +49,22 @@ type session struct {
 	reduced                                       time.Time
 	srtt, rttvar                                  int64
 	ackDue, heartbeat, lastRecv                   time.Time
+	idleInterval                                  time.Duration
+	clock                                         func() time.Time
+	closeRequest                                  *outgoing
+	closeSent, closeAttempted, openSent           bool
+	drainProgress                                 time.Time
+	remoteClose                                   bool
+	closeTarget                                   uint32
+	closeStatus                                   byte
+	graceDeadline                                 time.Time
 	rd, wd                                        time.Time
 }
 
 func newSession(u *underlay, id uint32, peer net.Addr, key mc.Key, user User) *session {
-	return &session{u: u, id: id, peer: peer, key: key, user: user, changed: make(chan struct{}), nonceRewrite: u.pattern.NonceRewriter(), wake: make(chan struct{}, 1), done: make(chan struct{}), reorder: map[uint32]wire.Segment{}, out: map[uint32]*outgoing{}, peerWindow: 16, cwnd: 16, slow: true, lastRecv: time.Now(), heartbeat: time.Now().Add(5 * time.Second)}
+	idle := heartbeatDelay()
+	now := u.clock()
+	return &session{idleInterval: idle, u: u, id: id, peer: peer, key: key, user: user, changed: make(chan struct{}), nonceRewrite: u.pattern.NonceRewriter(), wake: make(chan struct{}, 1), done: make(chan struct{}), reorder: map[uint32]wire.Segment{}, out: map[uint32]*outgoing{}, peerWindow: 16, cwnd: 16, slow: true, lastRecv: now, heartbeat: now.Add(idle), clock: u.clock}
 }
 func (s *session) signal() {
 	close(s.changed)
@@ -133,10 +145,13 @@ func (s *session) Read(b []byte) (int, error) {
 			s.mu.Unlock()
 			return n, nil
 		}
-		if s.closed {
+		if s.closed || s.closing {
 			e := s.err
 			if e == nil {
 				e = io.EOF
+				if !s.closed {
+					e = ErrClosed
+				}
 			}
 			s.mu.Unlock()
 			return 0, e
@@ -189,13 +204,7 @@ func (s *session) Write(b []byte) (int, error) {
 		if s.u.pattern.Mode == 0 && len(b) <= 1024 {
 			n = len(b)
 		}
-		s.mu.Lock()
-		m, e := s.next(2)
-		s.mu.Unlock()
-		if e != nil {
-			return 0, e
-		}
-		if e = s.enqueue(m, b[:n], nil); e != nil {
+		if e := s.queue(2, 0, b[:n]); e != nil {
 			return 0, e
 		}
 		sent = n
@@ -220,14 +229,7 @@ func (s *session) Write(b []byte) (int, error) {
 		frags := (chunk + cap - 1) / cap
 		for j := 0; j < frags; j++ {
 			n := min(cap, chunk-j*cap)
-			s.mu.Lock()
-			m, e := s.next(typ)
-			m.Fragment = byte(frags - j - 1)
-			s.mu.Unlock()
-			if e != nil {
-				return sent, e
-			}
-			if e = s.enqueue(m, b[sent:sent+n], nil); e != nil {
+			if e := s.queue(typ, byte(frags-j-1), b[sent:sent+n]); e != nil {
 				return sent, e
 			}
 			sent += n
@@ -241,13 +243,13 @@ func (s *session) countWrite(n int) {
 		s.u.server.account(s.user.Name, 0, n)
 	}
 }
-func (s *session) enqueue(m wire.Metadata, b []byte, handed chan struct{}) error {
-	if !s.u.udp {
-		return s.u.send(s, m, b)
-	}
+
+// queue allocates a sequence only after accepting the bytes. A Close waking a
+// blocked writer must not leave an unsent hole in the receive stream.
+func (s *session) queue(typ, fragment byte, b []byte) error {
 	for {
 		s.mu.Lock()
-		if s.closed {
+		if s.closed || s.closing {
 			s.mu.Unlock()
 			return ErrClosed
 		}
@@ -256,9 +258,22 @@ func (s *session) enqueue(m wire.Metadata, b []byte, handed chan struct{}) error
 			return os.ErrDeadlineExceeded
 		}
 		charge := 3 * len(b)
-		if len(s.pending) < 1024 && s.inBytes+s.outBytes+charge <= s.u.recvLimit && s.u.r.reserve(charge) {
+		if !s.u.udp || len(s.pending) < 1024 && s.inBytes+s.outBytes+charge <= s.u.recvLimit && s.u.r.reserve(charge) {
+			m, e := s.next(typ)
+			m.Fragment = fragment
+			if e != nil {
+				if s.u.udp {
+					s.u.r.release(charge)
+				}
+				s.mu.Unlock()
+				return e
+			}
+			if !s.u.udp {
+				s.mu.Unlock()
+				return s.u.send(s, m, b)
+			}
 			s.outBytes += charge
-			s.pending = append(s.pending, &outgoing{m: m, b: append([]byte(nil), b...), handed: handed})
+			s.pending = append(s.pending, &outgoing{m: m, b: append([]byte(nil), b...)})
 			s.signal()
 			s.mu.Unlock()
 			return nil
@@ -270,7 +285,8 @@ func (s *session) enqueue(m wire.Metadata, b []byte, handed chan struct{}) error
 		}
 	}
 }
-func (s *session) abort(e error) {
+
+func (s *session) finalize(e error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -303,11 +319,49 @@ func (s *session) discard() {
 	s.inBytes = 0
 	s.buffer = nil
 	s.incoming = nil
+	s.discarding = true
+	for seq, seg := range s.reorder {
+		seg.Body = nil
+		s.reorder[seq] = seg
+	}
 	if s.closed {
 		s.u.r.releaseSession(s)
 	}
 	s.mu.Unlock()
 }
+
+// abort sends at most one close, using the sequence already reserved by Close.
+// Underlay teardown cancels the context first, so it never writes a dead stream.
+func (s *session) abort(e error) {
+	s.outputMu.Lock()
+	defer s.outputMu.Unlock()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	var m wire.Metadata
+	send := !s.closeAttempted && (s.u.server != nil || s.openSent) && s.u.ctx.Err() == nil
+	if send {
+		if s.closeRequest == nil {
+			v, err := s.next(4)
+			if err != nil {
+				send = false
+			} else {
+				s.closeRequest = &outgoing{m: v}
+			}
+		}
+		if send {
+			m = s.closeRequest.m
+		}
+	}
+	s.mu.Unlock()
+	if send {
+		_ = s.u.send(s, m, nil)
+	}
+	s.finalize(e)
+}
+
 func (s *session) Close() error {
 	s.mu.Lock()
 	if s.closed || s.closing {
@@ -315,34 +369,75 @@ func (s *session) Close() error {
 		return nil
 	}
 	s.closing = true
-	m, e := s.next(4)
+	s.drainProgress = s.clock()
+	s.signal()
 	s.mu.Unlock()
-	if e == nil {
-		if s.u.udp {
-			handed := make(chan struct{})
-			s.mu.Lock()
-			if !s.closed && len(s.pending) < 1024 {
-				s.pending = append(s.pending, &outgoing{m: m, handed: handed})
-				s.signal()
-			} else {
-				close(handed)
-			}
-			s.mu.Unlock()
-			t := time.NewTimer(time.Second)
-			select {
-			case <-handed:
-			case <-s.done:
-			case <-t.C:
-				_ = s.u.send(s, m, nil)
-			}
-			t.Stop()
-		} else {
-			_ = s.u.send(s, m, nil)
-		}
+	// Let any already accepted TCP write finish, and wake any queued UDP writer.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
 	}
-	s.abort(nil)
+	m, e := s.next(4)
+	if e == nil {
+		s.closeRequest = &outgoing{m: m}
+	}
+	unopened := s.u.server == nil && !s.openSent && (!s.u.udp || len(s.pending) == 0 && len(s.out) == 0)
+	s.signal()
+	s.mu.Unlock()
+	if e != nil || unopened {
+		s.finalize(e)
+		return nil
+	}
+	if !s.u.udp {
+		s.outputMu.Lock()
+		e = s.u.send(s, m, nil)
+		s.finalize(e)
+		s.outputMu.Unlock()
+	}
 	return nil
 }
+
+// moveContiguous is called with mu held. Delivery backpressure is never a gap.
+func (s *session) moveContiguous(now time.Time) {
+	before := s.recv
+	for len(s.incoming) < 4096 {
+		v, ok := s.reorder[s.recv]
+		if !ok {
+			break
+		}
+		delete(s.reorder, s.recv)
+		s.recv++
+		if len(v.Body) > 0 {
+			s.incoming = append(s.incoming, v.Body)
+		}
+	}
+	if s.remoteClose && s.recv > before {
+		s.graceDeadline = now.Add(s.gapGrace())
+	}
+}
+func (s *session) gapGrace() time.Duration {
+	if s.srtt == 0 {
+		return 500 * time.Millisecond
+	}
+	return max(100*time.Millisecond, min(time.Second, 2*s.rto(1)))
+}
+func (s *session) closeReply() error {
+	s.mu.Lock()
+	m, e := s.next(5)
+	s.mu.Unlock()
+	if e == nil {
+		e = s.u.send(s, m, nil)
+	}
+	return e
+}
+func (s *session) finishRemote(e error) {
+	_ = s.closeReply()
+	s.finalize(e)
+}
+
 func (s *session) receive(seg wire.Segment) error {
 	m := seg.Meta
 	clientType := wire.ClientType(m.Type)
@@ -353,39 +448,68 @@ func (s *session) receive(seg wire.Segment) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		if s.u.udp && m.Type == 4 {
+			_ = s.closeReply()
+		}
 		return nil
 	}
-	s.lastRecv = time.Now()
+	now := s.clock()
+	s.lastRecv = now
 	if m.Type >= 10 {
 		s.seenLow = true
 	}
-	if m.Type == 4 || m.Type == 5 {
+	if m.Type == 5 {
+		valid := !s.u.udp || s.closeSent
 		s.mu.Unlock()
-		if m.Status != 0 {
-			s.abort(ErrCapacity)
+		if valid {
+			s.finalize(nil)
+		}
+		return nil
+	}
+	if m.Type == 4 {
+		if !s.u.udp || m.Status == 1 {
+			s.mu.Unlock()
+			var e error
+			if m.Status == 1 {
+				e = ErrCapacity
+			}
+			s.finishRemote(e)
 			return nil
 		}
-		if m.Type == 4 {
-			s.mu.Lock()
-			reply, e := s.next(5)
-			s.mu.Unlock()
-			if e == nil {
-				_ = s.u.send(s, reply, nil)
+		target := max(s.closeTarget, m.Seq)
+		for k := range s.reorder {
+			if k < math.MaxUint32 {
+				target = max(target, k+1)
+			} else {
+				target = math.MaxUint32
 			}
 		}
-		return s.Close()
+		if !s.remoteClose {
+			s.graceDeadline = now.Add(s.gapGrace())
+		}
+		s.remoteClose, s.closeTarget, s.closeStatus = true, target, m.Status
+		s.moveContiguous(now)
+		ready := s.recv >= s.closeTarget
+		s.signal()
+		s.mu.Unlock()
+		if ready {
+			s.finishRemote(nil)
+		}
+		return nil
 	}
-	oldOutstanding, oldWindow := len(s.out), s.peerWindow
+	if s.discarding {
+		seg.Body = nil
+	}
+	oldWindow := s.peerWindow
 	if s.u.udp && m.Type >= 6 {
 		s.acknowledge(m.Ack, m.Type == 8 || m.Type == 9)
 		s.peerWindow = int(m.Window)
+		if s.closing && oldWindow == 0 && s.peerWindow > 0 {
+			s.drainProgress = now
+		}
 	}
 	if m.Type == 8 || m.Type == 9 {
-		if len(s.out) != oldOutstanding || s.peerWindow != oldWindow {
-			s.signal()
-		} else {
-			s.signalNoWake()
-		}
+		s.signal()
 		s.mu.Unlock()
 		return nil
 	}
@@ -429,13 +553,17 @@ func (s *session) receive(seg wire.Segment) error {
 	}
 	if m.Seq < s.recv {
 		if s.ackDue.IsZero() {
-			s.ackDue = time.Now().Add(time.Millisecond)
+			s.ackDue = now.Add(time.Millisecond)
 		}
 		s.signal()
 		s.mu.Unlock()
 		return nil
 	}
 	if _, ok := s.reorder[m.Seq]; ok {
+		if s.ackDue.IsZero() {
+			s.ackDue = now.Add(time.Millisecond)
+		}
+		s.signal()
 		s.mu.Unlock()
 		return nil
 	}
@@ -445,22 +573,19 @@ func (s *session) receive(seg wire.Segment) error {
 	}
 	s.reorder[m.Seq] = seg
 	s.inBytes += len(seg.Body)
-	for {
-		v, ok := s.reorder[s.recv]
-		if !ok {
-			break
-		}
-		delete(s.reorder, s.recv)
-		s.recv++
-		if len(v.Body) > 0 {
-			s.incoming = append(s.incoming, v.Body)
-		}
+	if s.remoteClose && m.Seq < math.MaxUint32 {
+		s.closeTarget = max(s.closeTarget, m.Seq+1)
 	}
+	s.moveContiguous(now)
+	ready := s.remoteClose && s.recv >= s.closeTarget
 	if s.ackDue.IsZero() {
-		s.ackDue = time.Now().Add(time.Millisecond)
+		s.ackDue = now.Add(time.Millisecond)
 	}
 	s.signal()
 	s.mu.Unlock()
+	if ready {
+		s.finishRemote(nil)
+	}
 	return nil
 }
 func (s *session) acknowledge(bound uint32, standalone bool) {
@@ -474,8 +599,16 @@ func (s *session) acknowledge(bound uint32, standalone bool) {
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 	for _, k := range keys {
 		o := s.out[k]
+		if o.m.Type == 4 {
+			continue
+		}
 		if k < bound {
-			s.sample(time.Since(o.last))
+			if o.attempts == 1 {
+				s.sample(s.clock().Sub(o.last))
+			}
+			if s.closing {
+				s.drainProgress = s.clock()
+			}
 			delete(s.out, k)
 			charge := 3 * len(o.b)
 			s.outBytes -= charge
@@ -484,11 +617,11 @@ func (s *session) acknowledge(bound uint32, standalone bool) {
 				s.cwnd = min(4096, s.cwnd+1)
 			} else {
 				s.acked++
-				t := time.Since(s.reduced).Seconds()
+				t := s.clock().Sub(s.reduced).Seconds()
 				k0 := math.Cbrt(float64(s.wmax) * 0.3 / 0.4)
 				s.cwnd = max(16, min(4096, int(math.Floor(0.4*math.Pow(t-k0, 3)+float64(s.wmax)))+s.acked/16))
 			}
-		} else if k == bound && standalone {
+		} else if k == bound && standalone && o.attempts == 1 {
 			o.dups++
 		}
 	}
@@ -513,9 +646,9 @@ func (s *session) sample(d time.Duration) {
 func (s *session) rto(k int) time.Duration {
 	base := 2 * time.Second
 	if s.srtt > 0 {
-		base = time.Duration(1.5 * float64(time.Duration(s.srtt+max(4*s.rttvar, 10000)+1000)*time.Microsecond))
+		base = time.Duration(s.srtt+max(4*s.rttvar, 10000)+1000) * time.Microsecond
 	}
-	return min(10*time.Second, base*time.Duration(math.Floor(math.Pow(1.5, float64(k)))))
+	return min(5*time.Second, time.Duration(float64(base)*math.Pow(1.5, float64(k-1))))
 }
 func (s *session) run() {
 	defer s.u.r.wg.Done()
@@ -545,105 +678,6 @@ func (s *session) run() {
 		timer.Reset(max(time.Millisecond, time.Until(next)))
 	}
 }
-func (s *session) output() (time.Time, error) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return time.Now().Add(time.Hour), ErrClosed
-	}
-	now := time.Now()
-	next := minTime(s.heartbeat, s.lastRecv.Add(60*time.Second))
-	if now.Sub(s.lastRecv) > 60*time.Second {
-		s.mu.Unlock()
-		return next, context.DeadlineExceeded
-	}
-	var frames []*outgoing
-	keys := make([]uint32, 0, len(s.out))
-	for k := range s.out {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	timerLoss, fastLoss := false, false
-	for _, k := range keys {
-		o := s.out[k]
-		deadline := o.last.Add(s.rto(o.attempts))
-		if o.attempts >= 20 {
-			s.mu.Unlock()
-			return next, context.DeadlineExceeded
-		}
-		due := !now.Before(deadline)
-		fast := o.dups >= 3 && o.attempts == 1
-		if due || fast {
-			o.attempts++
-			o.last = now
-			o.dups = 0
-			frames = append(frames, o)
-			timerLoss = timerLoss || due
-			fastLoss = fastLoss || fast
-			deadline = now.Add(s.rto(o.attempts))
-		}
-		next = minTime(next, deadline)
-	}
-	if timerLoss {
-		s.cwnd = 16
-		s.slow = true
-	} else if fastLoss {
-		s.wmax = s.cwnd
-		s.cwnd = max(16, int(float64(s.cwnd)*0.7))
-		s.slow = false
-		s.acked = 0
-		s.reduced = now
-	}
-	window := max(0, min(s.cwnd-len(s.out), s.peerWindow))
-	for len(s.pending) > 0 && len(s.out) < 4095 && len(frames) < window {
-		o := s.pending[0]
-		if s.u.server == nil && !s.established && o.m.Type != 2 {
-			break
-		}
-		s.pending = s.pending[1:]
-		o.attempts = 1
-		o.last = now
-		s.out[o.m.Seq] = o
-		frames = append(frames, o)
-		next = minTime(next, now.Add(min(s.rto(1), 10*time.Millisecond)))
-	}
-	ack := (s.established || s.u.server != nil) && (!s.ackDue.IsZero() && !now.Before(s.ackDue) || !now.Before(s.heartbeat))
-	if ack {
-		typ := byte(8)
-		if s.u.server != nil {
-			typ = 9
-		}
-		seq := uint32(0)
-		if s.send > 0 {
-			seq = s.send - 1
-		}
-		frames = append(frames, &outgoing{m: wire.Metadata{Type: typ, ID: s.id, Seq: seq}})
-		s.ackDue = time.Time{}
-	}
-	if !s.ackDue.IsZero() {
-		next = minTime(next, s.ackDue)
-	}
-	if len(frames) > 0 {
-		s.heartbeat = now.Add(heartbeatDelay())
-		next = minTime(next, s.heartbeat)
-	}
-	s.signalNoWake()
-	s.mu.Unlock()
-	for _, o := range frames {
-		if e := s.u.send(s, o.m, o.b); e != nil {
-			return next, e
-		}
-		if o.handed != nil {
-			s.mu.Lock()
-			if o.handed != nil {
-				close(o.handed)
-				o.handed = nil
-			}
-			s.mu.Unlock()
-		}
-	}
-	return next, nil
-}
 func (s *session) signalNoWake() { close(s.changed); s.changed = make(chan struct{}) }
 func minTime(a, b time.Time) time.Time {
 	if a.IsZero() || b.Before(a) {
@@ -657,4 +691,181 @@ func heartbeatDelay() time.Duration {
 		return 5 * time.Second
 	}
 	return 5*time.Second + time.Duration(v-1000)*time.Millisecond
+}
+
+// output owns one scheduling round. All deadlines use elapsed time from the
+// injected monotonic clock; wire timestamps are refreshed by the underlay.
+func (s *session) output() (time.Time, error) {
+	s.outputMu.Lock()
+	defer s.outputMu.Unlock()
+	s.mu.Lock()
+	now := s.clock()
+	next := s.lastRecv.Add(60 * time.Second)
+	if s.closed {
+		s.mu.Unlock()
+		return next, nil
+	}
+	if !now.Before(next) {
+		s.mu.Unlock()
+		return next, context.DeadlineExceeded
+	}
+	s.moveContiguous(now)
+	if s.remoteClose {
+		ready := s.recv >= s.closeTarget
+		// A queued contiguous segment needs delivery space, not a loss timeout.
+		blocked := len(s.incoming) >= 4096
+		expired := !now.Before(s.graceDeadline) && !blocked
+		if ready || expired {
+			s.mu.Unlock()
+			var e error
+			if !ready {
+				e = io.ErrUnexpectedEOF
+			}
+			s.finishRemote(e)
+			return next, nil
+		}
+		if !blocked {
+			next = minTime(next, s.graceDeadline)
+		}
+	}
+	var frames []*outgoing
+	keys := make([]uint32, 0, len(s.out))
+	for k := range s.out {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	timerLoss, fastLoss := false, false
+	for _, k := range keys {
+		o := s.out[k]
+		deadline := o.last.Add(s.rto(o.attempts))
+		if o.m.Type != 4 && o.attempts >= 20 {
+			s.mu.Unlock()
+			return next, context.DeadlineExceeded
+		}
+		due := !now.Before(deadline)
+		fast := o.dups >= 3 && o.attempts == 1 && o.m.Type != 4
+		if due || fast {
+			if o.m.Type == 4 && o.attempts >= 3 {
+				s.mu.Unlock()
+				s.finalize(nil)
+				return next, nil
+			}
+			if o.m.Type != 4 && s.closing && o.attempts >= 3 && now.Sub(s.drainProgress) >= 3*time.Second {
+				s.mu.Unlock()
+				return next, context.DeadlineExceeded
+			}
+			o.attempts++
+			o.last, o.dups = now, 0
+			frames = append(frames, o)
+			timerLoss = timerLoss || due
+			fastLoss = fastLoss || fast
+			deadline = now.Add(s.rto(o.attempts))
+		}
+		next = minTime(next, deadline)
+	}
+	if timerLoss {
+		s.cwnd, s.slow = 16, true
+	} else if fastLoss {
+		s.wmax = s.cwnd
+		s.cwnd = max(16, int(float64(s.cwnd)*0.7))
+		s.slow, s.acked, s.reduced = false, 0, now
+	}
+	window := max(0, min(s.cwnd-len(s.out), s.peerWindow))
+	for len(s.pending) > 0 && len(s.out) < 4095 {
+		o := s.pending[0]
+		if s.u.server == nil && !s.established && o.m.Type != 2 {
+			break
+		}
+		if o.m.Type == 4 {
+			if len(s.out) != 0 {
+				break
+			}
+		} else if len(frames) >= window {
+			break
+		}
+		s.pending[0] = nil
+		s.pending = s.pending[1:]
+		o.attempts, o.last = 1, now
+		s.out[o.m.Seq] = o
+		frames = append(frames, o)
+		next = minTime(next, now.Add(s.rto(1)))
+	}
+	if s.closing && s.closeRequest != nil && s.closeRequest.attempts == 0 && len(s.pending) == 0 && len(s.out) == 0 && (s.established || s.u.server != nil) {
+		o := s.closeRequest
+		o.attempts, o.last = 1, now
+		s.out[o.m.Seq] = o
+		frames = append(frames, o)
+		next = minTime(next, now.Add(s.rto(1)))
+	}
+	if s.closing && len(s.out) == 0 && len(s.pending) > 0 && s.pending[0].m.Type != 4 && s.peerWindow == 0 {
+		deadline := s.drainProgress.Add(3 * time.Second)
+		if !now.Before(deadline) {
+			s.mu.Unlock()
+			return next, context.DeadlineExceeded
+		}
+		next = minTime(next, deadline)
+	}
+	active := s.established || s.u.server != nil
+	ack := active && (!s.ackDue.IsZero() && !now.Before(s.ackDue) || !now.Before(s.heartbeat))
+	if ack {
+		typ := byte(8)
+		if s.u.server != nil {
+			typ = 9
+		}
+		seq := uint32(0)
+		if s.send > 0 {
+			seq = s.send - 1
+		}
+		frames = append(frames, &outgoing{m: wire.Metadata{Type: typ, ID: s.id, Seq: seq}})
+		s.ackDue = time.Time{}
+		// Redraw jitter only for standalone ACKs, retaining it for data sends.
+		s.idleInterval = heartbeatDelay()
+	}
+	if len(frames) > 0 {
+		s.heartbeat = now.Add(s.idleInterval)
+	}
+	if active {
+		next = minTime(next, s.heartbeat)
+		if !s.ackDue.IsZero() {
+			next = minTime(next, s.ackDue)
+		}
+	}
+	s.signalNoWake()
+	s.mu.Unlock()
+	for _, o := range frames {
+		if e := s.u.send(s, o.m, o.b); e != nil {
+			return next, e
+		}
+	}
+	// Encoding and serialized socket writes may take measurable time. Rebuild
+	// deadlines from each actual send, never from an obsolete batch timestamp.
+	s.mu.Lock()
+	next = s.lastRecv.Add(60 * time.Second)
+	for _, o := range s.out {
+		next = minTime(next, o.last.Add(s.rto(o.attempts)))
+	}
+	if s.established || s.u.server != nil {
+		next = minTime(next, s.heartbeat)
+		if !s.ackDue.IsZero() {
+			next = minTime(next, s.ackDue)
+		}
+	}
+	if s.remoteClose && len(s.incoming) < 4096 {
+		next = minTime(next, s.graceDeadline)
+	}
+	if s.closing && len(s.out) == 0 && len(s.pending) > 0 && s.peerWindow == 0 {
+		next = minTime(next, s.drainProgress.Add(3*time.Second))
+	}
+	s.mu.Unlock()
+	return next, nil
+}
+
+func waitSessions(ctx context.Context, sessions []*session) {
+	for _, s := range sessions {
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
