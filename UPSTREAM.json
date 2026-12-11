@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "project": "enfein/mieru",
+  "baseline_tag": "v3.40.0",
+  "spec_version": "1.0",
+  "intentional_wire_deviations": [
+    {
+      "id": "U2a",
+      "reference": "enfein/mieru#338",
+      "url": "https://github.com/enfein/mieru/issues/338",
+      "transport": "udp",
+      "rule": "A nonempty payload uses metadata nonce plus one as a 192-bit big-endian integer; omit the derived nonce on wire.",
+      "default": true,
+      "legacy_opt_in": "unsafeLegacyUDP",
+      "automatic_fallback": false
+    }
+  ]
+}

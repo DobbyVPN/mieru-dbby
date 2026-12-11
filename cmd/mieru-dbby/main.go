@@ -1,0 +1,254 @@
+// Command mieru-dbby runs a local client bridge or a standalone multi-user server.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	mieru "github.com/DobbyVPN/mieru-dbby"
+	"github.com/DobbyVPN/mieru-dbby/internal/configio"
+	"github.com/DobbyVPN/mieru-dbby/localsocks"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if e := run(ctx, os.Args[1:], os.Stdout, os.Stderr); e != nil {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
+}
+func run(ctx context.Context, args []string, out, errOut io.Writer) error {
+	role := ""
+	clean := []string{}
+	for _, arg := range args {
+		if (arg == "client" || arg == "server") && role == "" {
+			role = arg
+		} else {
+			clean = append(clean, arg)
+		}
+	}
+	fs := flag.NewFlagSet("mieru-dbby", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	config := fs.String("config", "", "native configuration path")
+	format := fs.String("format", "", "json or toml (default: extension)")
+	readyFile := fs.String("socks-ready-file", "", "client readiness JSON file")
+	shutdown := fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown deadline")
+	fs.Usage = func() {
+		fmt.Fprintln(errOut, "usage: mieru-dbby {client|server} -config <path> [options]")
+		fs.PrintDefaults()
+	}
+	if e := fs.Parse(clean); e != nil {
+		return e
+	}
+	if role == "" || *config == "" || fs.NArg() != 0 || *shutdown <= 0 || *shutdown > time.Minute {
+		fs.Usage()
+		return errors.New("invalid command arguments")
+	}
+	if *format == "" {
+		*format = strings.TrimPrefix(strings.ToLower(filepath.Ext(*config)), ".")
+	}
+	if *format != "json" && *format != "toml" {
+		return errors.New("configuration extension must be .json or .toml, or supply -format")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	f, e := os.Open(*config)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stopStartup := context.AfterFunc(ctx, cancel)
+	defer stopStartup()
+	var closeAll func()
+	var graceful func(context.Context) error
+	var ready any
+	var runtimeErr <-chan error
+	if role == "client" {
+		var doc struct {
+			Client mieru.ClientConfig `json:"client"`
+			Socks  localsocks.Options `json:"socks"`
+		}
+		if e = configio.Decode(f, *format, &doc); e != nil {
+			return e
+		}
+		if doc.Client.UnsafeLegacyUDP {
+			fmt.Fprintln(errOut, "warning: unsafeLegacyUDP reuses AEAD nonces and is for compatibility testing only")
+		}
+		c, e := mieru.NewClient(doc.Client)
+		if e != nil {
+			return e
+		}
+		defer c.Close()
+		if doc.Socks.ListenAddress == "" {
+			doc.Socks.ListenAddress = "127.0.0.1:1080"
+		}
+		if doc.Socks.Authentication == "" {
+			doc.Socks.Authentication = "none"
+		}
+		b, e := localsocks.New(life, c, doc.Socks)
+		if e != nil {
+			return e
+		}
+		defer b.Close()
+		if e = b.Open(); e != nil {
+			return e
+		}
+		if e = b.WaitReady(ctx); e != nil {
+			return e
+		}
+		closeAll = func() { b.Close(); c.Close() }
+		graceful = func(ctx context.Context) error {
+			stop := context.AfterFunc(ctx, func() { c.Close() })
+			defer stop()
+			b.Close()
+			return c.Shutdown(ctx)
+		}
+		ready = struct {
+			Version      int    `json:"version"`
+			Role         string `json:"role"`
+			SocksAddress string `json:"socksAddress"`
+		}{1, "client", b.Addr().String()}
+	} else {
+		if *readyFile != "" {
+			return errors.New("-socks-ready-file is only supported for client")
+		}
+		var doc struct {
+			Server mieru.ServerConfig `json:"server"`
+		}
+		if e = configio.Decode(f, *format, &doc); e != nil {
+			return e
+		}
+		if doc.Server.UnsafeLegacyUDP {
+			fmt.Fprintln(errOut, "warning: unsafeLegacyUDP reuses AEAD nonces and is for compatibility testing only")
+		}
+		s, e := mieru.NewServer(doc.Server)
+		if e != nil {
+			return e
+		}
+		defer s.Close()
+		errs := make(chan error, 1)
+		go func() { errs <- s.Serve(life) }()
+		runtimeErr = errs
+		if e = s.WaitReady(ctx); e != nil {
+			return e
+		}
+		closeAll = func() { s.Close() }
+		graceful = s.Shutdown
+		ready = struct {
+			Version   int                     `json:"version"`
+			Role      string                  `json:"role"`
+			Listeners []mieru.ListenerAddress `json:"listeners"`
+		}{1, "server", s.Listeners()}
+	}
+	stopStartup()
+	if e = ctx.Err(); e != nil {
+		closeAll()
+		return e
+	}
+	data, e := json.Marshal(ready)
+	if e != nil {
+		return e
+	}
+	if *readyFile != "" {
+		cleanup, e := writeReady(*readyFile, data)
+		if e != nil {
+			return e
+		}
+		defer cleanup()
+	}
+	if _, e = fmt.Fprintf(out, "MIERU_DBBY_READY %s\n", data); e != nil {
+		return e
+	}
+	select {
+	case <-ctx.Done():
+		deadline, cancel := context.WithTimeout(context.WithoutCancel(ctx), *shutdown)
+		defer cancel()
+		_ = graceful(deadline)
+		closeAll()
+		return nil
+	case e = <-runtimeErr:
+		if e == nil {
+			e = errors.New("server stopped unexpectedly")
+		}
+		return e
+	}
+}
+func writeReady(path string, data []byte) (func(), error) {
+	reservation, e := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if e != nil {
+		return nil, e
+	}
+	original, e := reservation.Stat()
+	if e != nil {
+		reservation.Close()
+		os.Remove(path)
+		return nil, e
+	}
+	owned := original
+	held := reservation
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			if now, e := os.Lstat(path); e == nil && os.SameFile(owned, now) {
+				os.Remove(path)
+			}
+			held.Close()
+		})
+	}
+	tmp, e := os.CreateTemp(filepath.Dir(path), ".mieru-ready-*")
+	if e != nil {
+		cleanup()
+		return nil, e
+	}
+	published := false
+	defer func() {
+		if !published {
+			tmp.Close()
+		}
+		os.Remove(tmp.Name())
+	}()
+	if e = tmp.Chmod(0600); e == nil {
+		_, e = tmp.Write(append(data, '\n'))
+	}
+	if e == nil {
+		e = tmp.Sync()
+	}
+	info, statErr := tmp.Stat()
+	if e == nil {
+		e = statErr
+	}
+	if e != nil {
+		cleanup()
+		return nil, e
+	}
+	now, e := os.Lstat(path)
+	if e != nil || !os.SameFile(original, now) {
+		cleanup()
+		return nil, errors.New("readiness reservation was replaced")
+	}
+	if e = os.Rename(tmp.Name(), path); e != nil {
+		cleanup()
+		return nil, e
+	}
+	// Keep the published inode open until cleanup so an unlinked replacement
+	// cannot reuse its identity and be mistaken for an artifact we own.
+	reservation.Close()
+	held = tmp
+	owned = info
+	published = true
+	return cleanup, nil
+}

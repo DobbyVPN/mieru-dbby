@@ -1,0 +1,179 @@
+# mieru-dbby
+
+An Apache-2.0 Go library and standalone multi-user proxy server: an independently authored, library-first evolution of Mieru, unaffiliated with the original project. Module `github.com/DobbyVPN/mieru-dbby`, package `mierudbby`, protocol baseline `v3.40.0`, product specification **1.0**.
+
+Offline verification passes across all 12 packages, including the specification’s cryptographic vectors, all 248 low-entropy codec combinations and eight corpus digests, and local TCP/UDP end-to-end tests under the race detector. Local tests exercise standard/deferred CONNECT, UDP ASSOCIATE, all four low-entropy modes, multi-user authentication, concurrent multiplexing, negative authentication and safe/legacy mismatch. Stock-peer interoperability and external DobbyVPN integration remain unverified.
+
+The two-room clean-room firewall admits only the approved behavioral specification and sanitized verifier reports. Upstream implementation, tests, documentation text, internal names, source-location references, and revision identifiers do not cross into the author room. This implementation was authored offline from [SPEC.md](docs/SPEC.md) and standard Go engineering knowledge. [UPSTREAM.json](UPSTREAM.json) records the baseline and intentional wire deviation; it contains no upstream revision hash.
+
+TCP uses an independent implicit XChaCha20-Poly1305 nonce counter in each direction. Default UDP uses **U2a**: payload encryption uses the metadata nonce plus one, interpreted as a 192-bit big-endian integer. The derived nonce is omitted on wire. This separates the two operations within a datagram. Fresh independent CSPRNG draws, after shaping and user hints, still have a residual collision risk across senders. A fixed prefix and user hint can leave only 64 random bits. The allocator checks metadata/payload overlap and fails closed at its finite allocation limits; it cannot guarantee global uniqueness across independent processes.
+
+`UnsafeLegacyUDP` (JSON/TOML: `unsafeLegacyUDP`) deliberately restores the nonce reuse tracked by [enfein/mieru#338](https://github.com/enfein/mieru/issues/338), for compatibility testing only. It defaults to false. Both endpoints must select the same mode; there is no negotiation, probing, or fallback. Imports never enable this switch. Safe/legacy mismatch can authenticate control metadata while dropping every nonempty payload. Payload-free controls, SOCKS success, and provisional CONNECT success do not establish end-to-end interoperation.
+
+Build with Go 1.26 or newer and start two local processes using the approved, version-pinned vendor tree:
+
+```sh
+CGO_ENABLED=0 go build -mod=vendor -o mieru-dbby ./cmd/mieru-dbby
+./mieru-dbby server -config examples/server.toml
+./mieru-dbby client -config examples/client.toml --socks-ready-file ./client-ready.json
+# Equivalent JSON files: examples/server.json and examples/client.json.
+# Flags before the role also work:
+./mieru-dbby -config examples/client.json client
+# In another terminal, send SIGTERM or SIGINT to request shutdown.
+kill -TERM <pid>
+```
+
+The fixtures use synthetic credentials; replace them for deployment. The examples explicitly permit local destinations for demonstrations. Change both underlay bindings to `udp` to select safe U2a. Local SOCKS credentials are separate from transport-user credentials. The CLI defaults to loopback no-auth; a LAN listen address requires explicit local password authentication. The embedding bridge always defaults to randomly generated RFC 1929 credentials.
+
+The CLI prints one readiness line, such as `MIERU_DBBY_READY {"version":1,"role":"client","socksAddress":"127.0.0.1:1080"}`. Server readiness lists all bound listeners. Readiness means local listeners are servicing input; verify upstream health by exchanging nonempty destination-confirmed challenge and response bytes. Ready files are owner-only, published atomically, never overwrite an existing artifact, and are removed only while still owned by the process. `-shutdown-timeout 10s` bounds signal shutdown.
+
+A library client:
+
+```go
+package main
+
+import (
+    "context"
+    "io"
+    "log"
+    "os"
+    "time"
+    mieru "github.com/DobbyVPN/mieru-dbby"
+)
+
+func main() {
+    c, err := mieru.NewClient(mieru.ClientConfig{
+        Username: "alice", Password: "test-only",
+        Servers: []mieru.Endpoint{{Host: "127.0.0.1", Ports: []mieru.PortSpec{{Port: 8964, Network: "tcp"}}}},
+    })
+    if err != nil { log.Fatal(err) }
+    defer c.Close()
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
+    conn, err := c.Dial(ctx, "tcp", "example.com:80")
+    if err != nil { log.Fatal(err) }
+    defer conn.Close()
+    conn.SetDeadline(time.Now().Add(10*time.Second))
+    if _, err = io.WriteString(conn, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n"); err != nil { log.Fatal(err) }
+    if _, err = io.Copy(os.Stdout, conn); err != nil { log.Print(err) }
+}
+```
+
+A library server:
+
+```go
+s, err := mieru.NewServer(mieru.ServerConfig{
+    ListenAddress: "127.0.0.1",
+    Ports: []mieru.PortSpec{{Port: 8964, Network: "tcp"}, {Port: 8964, Network: "udp"}},
+    Users: []mieru.User{{Name: "alice", Password: "test-only"}},
+})
+if err != nil { return err }
+defer s.Close()
+// ctx controls the server lifetime; cancellation aborts Serve.
+return s.Serve(ctx)
+```
+
+For graceful shutdown, run `Serve` in an owner goroutine with a separate lifetime context, call `WaitReady(ctx)`, and call `Shutdown(deadlineCtx)` when the owner receives its stop signal. `SetUsers` validates and publishes a complete immutable registry; invalid reloads preserve the prior registry. Established sessions retain their user/key/policy snapshot.
+
+For DobbyVPN-style protected sockets and a proxy address available before `Open`:
+
+```go
+// ctx is the device-factory context carrying socket-protection values.
+// suppliedTransport implements protected Dialer/PacketDialer and Resolver hooks.
+cfg.Transport = suppliedTransport
+c, err := mieru.NewClient(cfg)
+if err != nil { return err }
+defer c.Close()
+b, err := localsocks.New(ctx, c, localsocks.Options{Transport: suppliedTransport})
+if err != nil { return err }
+defer b.Close()
+proxyAddress := b.ProxyAddress() // user:password@127.0.0.1:<reserved port>
+_ = proxyAddress               // give this to the device before Open
+if err = b.Open(); err != nil { return err }
+return b.WaitReady(ctx)
+```
+
+Import `github.com/DobbyVPN/mieru-dbby/localsocks`. Construction reserves the listener; `Open` serves that same socket. `Credentials` returns the random local credentials. UDP ASSOCIATE reserves a loopback relay, completes its remote handshake before reporting success, and sends every reply from that relay socket. The TCP control connection owns the relay lifetime. Empty datagrams remain datagrams. `UpstreamIPs`, `IPv6Unavailable`, and cancellable `WaitReady` support adapter probing; external DobbyVPN/tun2socks integration has not been tested.
+
+All socket creation goes through the selected `Transport` hooks; nil hooks use `net.Dialer`, `net.ListenConfig`, and `net.DefaultResolver`. Hooks must honor cancellation and own cleanup on failure. Context values survive derived deadlines and lifetime contexts. `UpstreamIPsContext(ctx)` resolves only configured upstream hosts through the injected resolver and refreshes the bypass cache. Literal upstream addresses are available immediately. Destination domains are sent to the remote server without local resolution.
+
+`Dial` runs CONNECT immediately in standard mode. Cancellation before remote handshake completion aborts the session and returns the context error. After successful handshake the connection is independent of that operation context. `HandshakeNoWait` defers the request until the first application write, combining that request with initial data; a read-first application waits for a write. Application reads consume the real reply internally. A local provisional CONNECT reply is not a health result. UDP association is never deferred by this option. Connection deadlines use standard `net.Conn` semantics.
+
+`ListenPacket(ctx)` returns a packet-over-stream association. `ListenPacketWithOptions(ctx, mieru.PacketOptions{AllowDomainAddresses:true})` additionally accepts typed domain-form source addresses (`mieru.Addr` implements `net.Addr`). `WriteTo` supports IPv4, IPv6, and domain destinations. Empty payloads return zero with no error. A short read buffer consumes one entire packet and returns `io.ErrShortBuffer`. Headers and framing must fit 65,535 bytes together.
+
+Native loaders accept the configuration object itself; CLI files use the `client`/`socks` or `server` envelope shown in [examples](examples/). Durations are Go duration strings such as `"10s"`. Unknown fields, duplicate JSON keys, duplicate/conflicting TOML definitions, invalid enums, and invalid credentials are errors. Traffic-pattern scalar pointers preserve unset versus explicit zero/false. Every unset pattern field is generated even without an explicit pattern; seed zero is deterministic.
+
+The dependency-free TOML parser supports tables, arrays of tables, quoted/literal strings, decimal integers, booleans, single-line arrays and inline tables, dotted/quoted keys, and comments. Multiline strings/arrays, floats, dates, numeric separators and nondecimal integers are explicitly unsupported. It supports the complete native configuration model and supplied examples. Files are limited to 1 MiB and JSON nesting to 32. Native exporters are not provided.
+
+Compatibility imports use only the standard library and plain model types:
+
+```go
+import "github.com/DobbyVPN/mieru-dbby/compat"
+
+clientCfg, err := compat.FromUpstreamClientJSON(clientJSON)
+serverCfg, err := compat.FromUpstreamServerJSON(serverJSON)
+profileCfg, err := compat.FromUpstreamClientJSONProfile(clientJSON, "work")
+linkCfg, err := compat.FromMieruURI("mieru://Ci0KAXASEgoFYWxpY2USCXRlc3Qtb25seRoSCgkxOTIuMC4yLjIaBQiERhACMAESAXAYhUYguAg=")
+queryCfg, err := compat.FromMierusURI("mierus://alice:test-only@192.0.2.2?profile=p&port=8964&protocol=TCP")
+```
+
+Check each returned error before using its configuration. Simple imports select the active profile, retain optional transport-field presence, and ignore known CLI settings without opening sockets. They reject unknown fields and malformed protobuf wire input. Binary links use standard padded Base64 with no protobuf runtime. Export/CLI-sidecar round trips are not offered. Importing UDP never opts into unsafe legacy cryptography. Nonempty egress-proxy chaining and dialer sections are unsupported.
+
+Private/loopback egress is denied unless the authenticated user explicitly permits it. The baseline domain-name policy checks the listed localhost names before DNS, rather than automatically denying every private DNS answer. `ServerConfig.Policy` can inspect each original destination and each resolved address, including each UDP datagram. Static DNS hosts and dual-stack preferences are supported. Quotas count session-stream upload/download bytes, including SOCKS and inner framing, once per logical transfer; outer padding/encryption and retransmissions are excluded. Admission rejects when whole MiB over a rolling interval exceeds a configured quota. Quota series hold at most 4,096 second-resolution samples per retained identity; overflow fails closed on new admission for the maximum retention interval instead of forgetting usage. This conservative overflow behavior can reject users earlier than the exact quota. Quota days are limited to 3,660; at most 8,192 historical identities are retained.
+
+Resource capacities are finite; these are capacity bounds, **not measured RSS claims**:
+
+| Resource | Client default / ceiling | Server default / ceiling |
+|---|---:|---:|
+| Underlays | 32 / 512 configurable | 512 / 512 accepted TCP; at most 1,024 UDP bindings |
+| Sessions, including closed streams retaining unread bytes | 256 / 1,024 | 1,024 / 1,024 |
+| Pending dials / handshakes | 256 | 256 |
+| Retained payload budget | 128 MiB | 256 MiB |
+| Per-session payload budget | 4 MiB | 4 MiB |
+| Receive / outstanding segments | 4,096 each | 4,096 each |
+| Pending send segments | 1,024 | 1,024 |
+| Accept backlog setting | 64 | 64 |
+| Replay capacity per generation and transport | 65,536 | 4,194,304 |
+| Users / normalized bindings / quotas per user | — / 1,024 / — | 4,096 / 1,024 / 64 |
+| Remembered UDP destinations per association | — | 1,024 |
+
+Replay capacity zero explicitly disables that cache; other zero capacity settings select defaults. Negative or over-ceiling values are rejected. UDP packet intake is serialized per listening socket, with a 1,501-byte buffer to detect oversized input. TCP receive backpressure stalls the entire multiplexed underlay. There is no goroutine per unadmitted datagram. Workers are one reader per underlay, one scheduler per UDP session, one proxy handler and one copying/packet worker per server session, one CLI bridge accept loop and at most 256 bridge handlers, plus at most two relay workers per admitted local association and per-operation context-cancellation callbacks. `Close` waits for owned workers; `Shutdown(ctx)` attempts bounded baseline close first.
+
+For capacity accounting let `S` be admitted sessions, `U` admitted underlays, `R` replay capacity, `E ≤ 1024` remembered endpoints per association, and `A ≤ 2^20` nonce reservations across at most `A` keys. Retained payload is bounded by `min(instanceBudget, 4 MiB × S)`; send buffers are charged at three times plaintext size for retained expansion/ciphertext. Additional storage consists of **4R replay entries** (two transports × two generations, tags capped at 128 bytes), **A × (56-byte nonce key + map metadata)** plus at most A key-count entries, **S × (4096 receive + 4096 outstanding + 1024 pending segment slots)**, **E header entries per association** (headers at most 262 bytes), **8192 × 4096 quota samples**, per-instance user/binding tables, and bounded per-worker frame/copy scratch space. Go map/slice growth, allocator overhead and goroutine stacks add runtime-dependent overhead to these explicit slot bounds; they are separate from the retained-payload budget. Replay caches can dominate memory at the server default. Nonce allocation permits at most 2^18 operations per key and 2^20 per instance, then fails closed without eviction. Replace the instance after exhaustion.
+
+The baseline single-stage UDP close does not guarantee delivery of queued or outstanding data: a lost final segment or an overtaking close can produce a short stream ending at EOF. A short clean EOF is not successful delivery. Close requests/responses are not retained after finalization. Use an application byte count/digest to determine complete transfer.
+
+| Underlay | Application | Candidate ↔ candidate | Stock baseline in either role |
+|---|---|---|---|
+| TCP | CONNECT | Local end-to-end PASS | Unverified |
+| TCP | UDP ASSOCIATE | Local end-to-end PASS | Unverified |
+| Safe U2a UDP (default) | CONNECT | Local end-to-end PASS | Intentionally incompatible for nonempty payloads |
+| Safe U2a UDP (default) | UDP ASSOCIATE | Local end-to-end PASS | Intentionally incompatible for nonempty payloads |
+| Explicit legacy UDP | CONNECT | Local end-to-end PASS | Unverified; unsafe opt-in required |
+| Explicit legacy UDP | UDP ASSOCIATE | Not exercised | Unverified; unsafe opt-in required |
+
+No stock binary, reference implementation, or external network was accessed in the author room. Impaired-UDP/stock comparison and raw verifier verdicts remain external acceptance work.
+
+| Metric | Measurement |
+|---|---|
+| Binary size | **not measured** |
+| Idle RSS | **not measured** |
+| RSS at stated concurrency | **not measured** |
+| Goroutine count under load | **not measured** |
+| Throughput | **not measured** |
+| RTT / handshake latency | **not measured** |
+| Impaired-UDP delivery | **not measured** |
+
+Any future measurement must state hardware, OS, Go version, build options, load, directions, codec/transport and test date. No upstream footprint or performance claims are reproduced.
+
+Dependencies are pinned in `go.mod` and `go.sum`: `golang.org/x/crypto v0.61.0` and `golang.org/x/sys v0.51.0`. As a repository policy, `vendor/` is gitignored to keep the repository lightweight; the approved tree remains on disk for offline builds. A fresh checkout needs that approved vendor tree restored separately. No dependency download or automatic toolchain download is part of the offline workflow.
+
+Release checks (run against the real vendored crypto, with no overlays):
+
+```sh
+export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+go vet -mod=vendor ./...
+go build -mod=vendor ./...
+CGO_ENABLED=0 go build -mod=vendor ./...
+go test -mod=vendor -race -count=1 ./...
+```

@@ -1,0 +1,553 @@
+package mierudbby
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	mc "github.com/DobbyVPN/mieru-dbby/cipher"
+	"github.com/DobbyVPN/mieru-dbby/internal/socks"
+	"github.com/DobbyVPN/mieru-dbby/model"
+	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+)
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+type binding struct {
+	host, network string
+	port          int
+}
+type Client struct {
+	cfg         ClientConfig
+	pattern     trafficpattern.Pattern
+	r           *resources
+	mu          sync.Mutex
+	underlays   []*underlay
+	endpoints   []binding
+	ips         map[string]net.IP
+	closed      bool
+	pending     int
+	life        context.Context
+	cancel      context.CancelFunc
+	maintenance bool
+	changed     chan struct{}
+	workers     sync.WaitGroup
+	closeOnce   sync.Once
+	done        chan struct{}
+}
+
+func NewClient(cfg ClientConfig) (*Client, error) {
+	if e := model.ValidateClient(&cfg); e != nil {
+		return nil, e
+	}
+	p, e := trafficpattern.Generate(cfg.TrafficPattern)
+	if e != nil {
+		return nil, e
+	}
+	c := &Client{cfg: cfg, pattern: p, r: newResources(cfg.Limits, false), ips: map[string]net.IP{}, done: make(chan struct{}), changed: make(chan struct{})}
+	c.life, c.cancel = context.WithCancel(context.Background())
+	for _, s := range cfg.Servers {
+		ps, _ := model.ExpandPorts(s.Ports)
+		for _, p := range ps {
+			c.endpoints = append(c.endpoints, binding{s.Host, p.Network, p.Port})
+		}
+		if ip := net.ParseIP(s.Host); ip != nil {
+			c.ips[ip.String()] = append(net.IP(nil), ip...)
+		}
+	}
+	return c, nil
+}
+func (c *Client) UpstreamIPs() []net.IP {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []net.IP
+	for _, ip := range c.ips {
+		out = append(out, append(net.IP(nil), ip...))
+	}
+	return out
+}
+func (c *Client) UpstreamIPsContext(ctx context.Context) ([]net.IP, error) {
+	ips := map[string]net.IP{}
+	seen := map[string]bool{}
+	for _, b := range c.endpoints {
+		if seen[b.host] {
+			continue
+		}
+		seen[b.host] = true
+		v, e := resolve(ctx, c.cfg.Transport, b.host)
+		if e != nil {
+			return nil, e
+		}
+		for _, ip := range v {
+			if ip.To16() != nil {
+				ips[ip.String()] = append(net.IP(nil), ip...)
+			}
+		}
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
+	c.ips = ips
+	c.mu.Unlock()
+	return c.UpstreamIPs(), nil
+}
+func (c *Client) newSession(ctx context.Context) (*session, error) {
+retry:
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if !c.r.admit() {
+		c.mu.Unlock()
+		return nil, ErrCapacity
+	}
+	f := 1
+	switch c.cfg.Multiplexing {
+	case "off":
+		f = 0
+	case "middle":
+		f = 2
+	case "high":
+		f = 3
+	}
+	var usable []*underlay
+	for _, u := range c.underlays {
+		u.mu.Lock()
+		ok := !u.closed && u.disabledAt.IsZero() && u.sentBytes.Load() < uint64(512<<20)<<f && u.receivedBytes.Load() < uint64(512<<20)<<f && (!u.udp || time.Since(u.created) < 60*time.Second)
+		u.mu.Unlock()
+		if ok {
+			usable = append(usable, u)
+		}
+	}
+	n, e := trafficpattern.Uniform(len(usable)*f + 1)
+	if e != nil {
+		c.r.sessions.Add(-1)
+		c.mu.Unlock()
+		return nil, e
+	}
+	var u *underlay
+	if f > 0 && n < len(usable)*f {
+		u = usable[n/f]
+	}
+	if u == nil && len(c.underlays)+c.pending >= c.cfg.Limits.MaxUnderlays && f > 0 && len(usable) > 0 {
+		u = usable[0]
+	}
+	if u == nil {
+		if c.pending >= 256 || len(c.underlays)+c.pending >= c.cfg.Limits.MaxUnderlays {
+			c.r.sessions.Add(-1)
+			if f > 0 && c.pending > 0 {
+				ch := c.changed
+				c.mu.Unlock()
+				select {
+				case <-ch:
+					goto retry
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			c.mu.Unlock()
+			return nil, ErrCapacity
+		}
+		c.pending++
+		c.workers.Add(1)
+		c.mu.Unlock()
+		u, e = c.connect(ctx)
+		c.mu.Lock()
+		c.pending--
+		close(c.changed)
+		c.changed = make(chan struct{})
+		c.workers.Done()
+		if e != nil || c.closed {
+			if u != nil {
+				u.stop()
+			}
+			c.r.sessions.Add(-1)
+			c.mu.Unlock()
+			if e != nil {
+				return nil, e
+			}
+			return nil, ErrClosed
+		}
+		c.underlays = append(c.underlays, u)
+		if !c.maintenance {
+			c.maintenance = true
+			c.workers.Add(1)
+			go c.maintain()
+		}
+		c.workers.Add(1)
+		go func() { defer c.workers.Done(); u.run() }()
+	}
+	var id uint32
+	u.mu.Lock()
+	for {
+		var b [4]byte
+		if _, e = io.ReadFull(rand.Reader, b[:]); e != nil {
+			break
+		}
+		id = binary.BigEndian.Uint32(b[:])
+		if id != 0 && u.sessions[u.sid(id, u.peer)] == nil {
+			break
+		}
+	}
+	if e != nil || u.closed {
+		u.mu.Unlock()
+		c.r.sessions.Add(-1)
+		c.mu.Unlock()
+		if e == nil {
+			e = ErrClosed
+		}
+		return nil, e
+	}
+	s := newSession(u, id, u.peer, u.key, u.user)
+	c.r.track(s)
+	u.sessions[u.sid(id, u.peer)] = s
+	if u.udp {
+		c.r.wg.Add(1)
+		go s.run()
+	}
+	u.mu.Unlock()
+	c.mu.Unlock()
+	return s, nil
+}
+func (c *Client) connect(ctx context.Context) (*underlay, error) {
+	ctx, cancel := operation(ctx, c.cfg.Limits.DialTimeout)
+	defer cancel()
+	stop := context.AfterFunc(c.life, cancel)
+	defer stop()
+	i, e := trafficpattern.Uniform(len(c.endpoints))
+	if e != nil {
+		return nil, e
+	}
+	b := c.endpoints[i]
+	ips, e := resolve(ctx, c.cfg.Transport, b.host)
+	if e != nil {
+		return nil, e
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("no upstream addresses")
+	}
+	h, e := mc.Credential(c.cfg.Username, c.cfg.Password, c.cfg.HashedPassword)
+	if e != nil {
+		return nil, e
+	}
+	var last error
+	for _, ip := range ips {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if ip.To16() == nil {
+			continue
+		}
+		address := net.JoinHostPort(ip.String(), itoa(b.port))
+		u := makeUnderlay(context.WithoutCancel(ctx), c.r, c.pattern, c.cfg.MTU, c.cfg.Limits.MaxSessionRecvBytes, c.cfg.UnsafeLegacyUDP)
+		u.key = mc.Derive(h, mc.Slot(time.Now()))
+		u.user = User{Name: c.cfg.Username}
+		u.udp = b.network == "udp"
+		if u.udp {
+			u.peer = &net.UDPAddr{IP: ip, Port: b.port}
+			u.pc, last = packetDial(ctx, c.cfg.Transport, "udp", address)
+		} else {
+			u.conn, last = dial(ctx, c.cfg.Transport, "tcp", address, false)
+			if last == nil {
+				u.peer = u.conn.RemoteAddr()
+			}
+		}
+		if last == nil {
+			c.mu.Lock()
+			c.ips[ip.String()] = append(net.IP(nil), ip...)
+			c.mu.Unlock()
+			return u, nil
+		}
+		u.stop()
+	}
+	return nil, last
+}
+func (c *Client) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if network != "tcp" {
+		return nil, model.Invalid("network", "Dial supports tcp")
+	}
+	a, e := socks.ParseAddr(address)
+	if e != nil {
+		return nil, e
+	}
+	return c.proxy(ctx, 1, a, c.cfg.HandshakeNoWait)
+}
+func (c *Client) proxy(ctx context.Context, cmd byte, a Addr, deferHandshake bool) (net.Conn, error) {
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
+	s, e := c.newSession(ctx)
+	if e != nil {
+		return nil, e
+	}
+	request, e := socks.Request(cmd, a)
+	if e != nil {
+		s.abort(e)
+		return nil, e
+	}
+	p := &proxyConn{session: s, ctx: ctx, pending: request, timeout: c.cfg.Limits.HandshakeTimeout}
+	p.stop = context.AfterFunc(ctx, func() {
+		p.state.Lock()
+		defer p.state.Unlock()
+		if !p.finished {
+			s.abort(ctx.Err())
+		}
+	})
+	if deferHandshake {
+		return p, nil
+	}
+	_ = s.SetDeadline(time.Now().Add(c.cfg.Limits.HandshakeTimeout))
+	if _, e = p.Write(nil); e == nil {
+		e = p.handshake()
+	}
+	if e != nil {
+		p.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, e
+	}
+	return p, nil
+}
+
+type proxyConn struct {
+	*session
+	ctx                 context.Context
+	stop                func() bool
+	writeLock, readLock sync.Mutex
+	state               sync.Mutex
+	timeout             time.Duration
+	pending             []byte
+	finished            bool
+}
+
+func (p *proxyConn) Write(b []byte) (int, error) {
+	p.writeLock.Lock()
+	defer p.writeLock.Unlock()
+	if p.pending != nil {
+		if e := p.ctx.Err(); e != nil {
+			return 0, e
+		}
+		_ = p.session.SetDeadline(time.Now().Add(p.timeout))
+		pre := p.pending
+		p.pending = nil
+		first := min(len(b), 32768-len(pre))
+		v := make([]byte, len(pre)+first)
+		copy(v, pre)
+		copy(v[len(pre):], b[:first])
+		n, e := p.session.Write(v)
+		n = max(0, n-len(pre))
+		if e != nil {
+			return n, e
+		}
+		if n < len(b) {
+			more, e := p.session.Write(b[n:])
+			return n + more, e
+		}
+		return n, nil
+	}
+	return p.session.Write(b)
+}
+func (p *proxyConn) handshake() error {
+	p.state.Lock()
+	finished := p.finished
+	p.state.Unlock()
+	if finished {
+		return nil
+	}
+	_, e := socks.ReadReply(p.session)
+	if e != nil {
+		return e
+	}
+	p.state.Lock()
+	if p.ctx.Err() != nil {
+		p.state.Unlock()
+		return p.ctx.Err()
+	}
+	p.finished = true
+	p.state.Unlock()
+	if p.stop != nil {
+		p.stop()
+	}
+	return p.session.SetDeadline(time.Time{})
+}
+
+func (p *proxyConn) Read(b []byte) (int, error) {
+	p.readLock.Lock()
+	defer p.readLock.Unlock()
+	if e := p.handshake(); e != nil {
+		p.session.abort(e)
+		return 0, e
+	}
+	return p.session.Read(b)
+}
+func (p *proxyConn) Close() error {
+	if p.stop != nil {
+		p.stop()
+	}
+	return p.session.Close()
+}
+
+type PacketOptions struct{ AllowDomainAddresses bool }
+
+func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
+	return c.ListenPacketWithOptions(ctx, PacketOptions{})
+}
+func (c *Client) ListenPacketWithOptions(ctx context.Context, o PacketOptions) (net.PacketConn, error) {
+	conn, e := c.proxy(ctx, 3, Addr{Host: "0.0.0.0"}, false)
+	if e != nil {
+		return nil, e
+	}
+	return &packetStream{Conn: conn, allowDomain: o.AllowDomainAddresses}, nil
+}
+
+type packetStream struct {
+	net.Conn
+	allowDomain bool
+	rm, wm      sync.Mutex
+}
+
+func (p *packetStream) WriteTo(b []byte, a net.Addr) (int, error) {
+	p.wm.Lock()
+	defer p.wm.Unlock()
+	dst, e := socks.ParseAddr(a.String())
+	if e != nil {
+		return 0, e
+	}
+	v, e := socks.UDP(dst, b)
+	if e != nil {
+		return 0, e
+	}
+	v, e = socks.Frame(v)
+	if e != nil {
+		return 0, e
+	}
+	_, e = p.Conn.Write(v)
+	if e != nil {
+		return 0, e
+	}
+	return len(b), nil
+}
+func (p *packetStream) ReadFrom(b []byte) (int, net.Addr, error) {
+	p.rm.Lock()
+	defer p.rm.Unlock()
+	v, e := socks.ReadFrame(p.Conn)
+	if e != nil {
+		return 0, nil, e
+	}
+	a, v, e := socks.ReadUDP(v)
+	if e != nil {
+		return 0, nil, e
+	}
+	var addr net.Addr
+	if ip := net.ParseIP(a.Host); ip != nil {
+		addr = &net.UDPAddr{IP: ip, Port: a.Port}
+	} else if p.allowDomain {
+		addr = a
+	} else {
+		return 0, nil, errors.New("domain source requires AllowDomainAddresses")
+	}
+	n := copy(b, v)
+	if n < len(v) {
+		return n, addr, io.ErrShortBuffer
+	}
+	return n, addr, nil
+}
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.cancel()
+		close(c.changed)
+		c.changed = make(chan struct{})
+		us := append([]*underlay(nil), c.underlays...)
+		c.mu.Unlock()
+		for _, u := range us {
+			u.stop()
+		}
+		c.workers.Wait()
+		c.r.discardAll()
+		c.r.wg.Wait()
+		close(c.done)
+	})
+	<-c.done
+	return nil
+}
+func (c *Client) Shutdown(ctx context.Context) error {
+	c.mu.Lock()
+	var ss []*session
+	for _, u := range c.underlays {
+		u.mu.Lock()
+		for _, s := range u.sessions {
+			ss = append(ss, s)
+		}
+		u.mu.Unlock()
+	}
+	c.mu.Unlock()
+	stop := context.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		us := append([]*underlay(nil), c.underlays...)
+		c.mu.Unlock()
+		for _, u := range us {
+			u.stop()
+		}
+	})
+	defer stop()
+	for _, s := range ss {
+		if ctx.Err() != nil {
+			break
+		}
+		s.Close()
+	}
+	c.Close()
+	return ctx.Err()
+}
+
+func (c *Client) maintain() {
+	defer c.workers.Done()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	jitter, _ := trafficpattern.Uniform(61)
+	interval := time.Duration(120+jitter) * time.Second
+	for {
+		select {
+		case <-c.life.Done():
+			return
+		case <-ticker.C:
+			c.mu.Lock()
+			var stop []*underlay
+			keep := c.underlays[:0]
+			for _, u := range c.underlays {
+				u.mu.Lock()
+				closed := u.closed
+				if !closed && len(u.sessions) == 0 && time.Since(u.last) >= interval {
+					if u.disabledAt.IsZero() {
+						u.disabledAt = time.Now()
+					} else if time.Since(u.disabledAt) >= interval {
+						stop = append(stop, u)
+					}
+				}
+				u.mu.Unlock()
+				if !closed {
+					keep = append(keep, u)
+				}
+			}
+			c.underlays = keep
+			c.mu.Unlock()
+			for _, u := range stop {
+				u.stop()
+			}
+		}
+	}
+}

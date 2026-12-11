@@ -1,0 +1,235 @@
+package mierudbby
+
+import (
+	"context"
+	"errors"
+	mc "github.com/DobbyVPN/mieru-dbby/cipher"
+	"github.com/DobbyVPN/mieru-dbby/replay"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+func resolve(ctx context.Context, t Transport, host string) ([]net.IP, error) {
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}, nil
+	}
+	var ips []net.IP
+	var e error
+	if t.Resolver != nil {
+		ips, e = t.Resolver(ctx, host)
+	} else {
+		ips, e = net.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if e != nil {
+		return nil, e
+	}
+	if len(ips) > 1024 {
+		return nil, ErrCapacity
+	}
+	var out []net.IP
+	for _, ip := range ips {
+		if ip.To16() != nil {
+			out = append(out, append(net.IP(nil), ip...))
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("resolver returned no numeric addresses")
+	}
+	return out, nil
+}
+func dial(ctx context.Context, t Transport, network, address string, egress bool) (net.Conn, error) {
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
+	f := t.Dialer
+	if egress {
+		f = t.EgressDialer
+	}
+	var c net.Conn
+	var e error
+	if f != nil {
+		c, e = f(ctx, network, address)
+	} else {
+		c, e = (&net.Dialer{}).DialContext(ctx, network, address)
+	}
+	if ctx.Err() != nil {
+		e = ctx.Err()
+	}
+	if e != nil {
+		if c != nil {
+			c.Close()
+		}
+		return nil, e
+	}
+	if c == nil {
+		return nil, errors.New("transport returned a nil connection")
+	}
+	return c, nil
+}
+func listen(ctx context.Context, t Transport, n, a string) (net.Listener, error) {
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
+	var l net.Listener
+	var e error
+	if t.StreamListen != nil {
+		l, e = t.StreamListen(ctx, n, a)
+	} else {
+		l, e = (&net.ListenConfig{}).Listen(ctx, n, a)
+	}
+	if ctx.Err() != nil {
+		e = ctx.Err()
+	}
+	if e != nil {
+		if l != nil {
+			l.Close()
+		}
+		return nil, e
+	}
+	if l == nil {
+		return nil, errors.New("transport returned a nil listener")
+	}
+	return l, nil
+}
+func packetListen(ctx context.Context, t Transport, n, a string, egress bool) (net.PacketConn, error) {
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
+	f := t.PacketListen
+	if egress {
+		f = t.EgressPacketListen
+	}
+	var pc net.PacketConn
+	var e error
+	if f != nil {
+		pc, e = f(ctx, n, a)
+	} else {
+		pc, e = (&net.ListenConfig{}).ListenPacket(ctx, n, a)
+	}
+	if ctx.Err() != nil {
+		e = ctx.Err()
+	}
+	if e != nil {
+		if pc != nil {
+			pc.Close()
+		}
+		return nil, e
+	}
+	if pc == nil {
+		return nil, errors.New("transport returned a nil packet listener")
+	}
+	return pc, nil
+}
+
+type connectedPacket struct{ net.Conn }
+
+func (c *connectedPacket) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, e := c.Read(b)
+	return n, c.RemoteAddr(), e
+}
+func (c *connectedPacket) WriteTo(b []byte, a net.Addr) (int, error) {
+	if a != nil && a.String() != c.RemoteAddr().String() {
+		return 0, net.InvalidAddrError("unexpected packet peer")
+	}
+	return c.Write(b)
+}
+func packetDial(ctx context.Context, t Transport, n, a string) (net.PacketConn, error) {
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
+	if t.PacketDialer != nil {
+		pc, e := t.PacketDialer(ctx, n, a)
+		if ctx.Err() != nil {
+			e = ctx.Err()
+		}
+		if e != nil {
+			if pc != nil {
+				pc.Close()
+			}
+			return nil, e
+		}
+		if pc == nil {
+			return nil, errors.New("transport returned a nil packet dial")
+		}
+		return pc, nil
+	}
+	c, e := dial(ctx, t, n, a, false)
+	if e != nil {
+		return nil, e
+	}
+	return &connectedPacket{c}, nil
+}
+
+// resources accounts payload ownership before allocating retained buffers.
+type resources struct {
+	all          sync.Map
+	bytes        atomic.Int64
+	sessions     atomic.Int64
+	maxBytes     int64
+	maxSessions  int
+	alloc        mc.Allocator
+	tcp, udp     *replay.Cache
+	wg           sync.WaitGroup
+	safeFailures atomic.Uint64
+	authFailures atomic.Uint64
+	replays      atomic.Uint64
+}
+
+func newResources(l Limits, server bool) *resources {
+	cap := 65536
+	budget := int64(128 << 20)
+	maxS := l.MaxSessions
+	if server {
+		cap = 4194304
+		budget = 256 << 20
+		maxS = l.MaxConcurrentSessions
+	}
+	if l.ReplayCapacity != nil {
+		cap = *l.ReplayCapacity
+	}
+	return &resources{maxBytes: budget, maxSessions: maxS, tcp: replay.New(cap), udp: replay.New(cap)}
+}
+func (r *resources) reserve(n int) bool {
+	for {
+		v := r.bytes.Load()
+		if n < 0 || v+int64(n) > r.maxBytes {
+			return false
+		}
+		if r.bytes.CompareAndSwap(v, v+int64(n)) {
+			return true
+		}
+	}
+}
+func (r *resources) release(n int) { r.bytes.Add(-int64(n)) }
+func (r *resources) admit() bool {
+	for {
+		v := r.sessions.Load()
+		if v >= int64(r.maxSessions) {
+			return false
+		}
+		if r.sessions.CompareAndSwap(v, v+1) {
+			return true
+		}
+	}
+}
+func operation(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, d)
+}
+
+func (r *resources) track(s *session) { r.all.Store(s, struct{}{}) }
+func (r *resources) releaseSession(s *session) {
+	if _, ok := r.all.LoadAndDelete(s); ok {
+		r.sessions.Add(-1)
+	}
+}
+func (r *resources) discardAll() {
+	r.all.Range(func(k, v any) bool { s := k.(*session); s.abort(ErrClosed); s.discard(); return true })
+}

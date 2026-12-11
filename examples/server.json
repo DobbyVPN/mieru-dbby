@@ -1,0 +1,1 @@
+{"server":{"listenAddress":"127.0.0.1","ports":[{"port":8964,"network":"tcp"}],"users":[{"name":"alice","password":"test-only","allowLoopbackIP":true,"allowPrivateIP":true}]}}

@@ -1,0 +1,399 @@
+// Package localsocks reserves and serves a local SOCKS5 bridge for VPN embedding.
+package localsocks
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	mieru "github.com/DobbyVPN/mieru-dbby"
+	"github.com/DobbyVPN/mieru-dbby/internal/socks"
+	"github.com/DobbyVPN/mieru-dbby/internal/wire"
+	"io"
+	"net"
+	"net/url"
+	"sync"
+	"time"
+)
+
+type Options struct {
+	ListenAddress  string          `json:"listenAddress" toml:"listenAddress"`
+	Authentication string          `json:"authentication" toml:"authentication"`
+	Username       string          `json:"username" toml:"username"`
+	Password       string          `json:"password" toml:"password"`
+	Transport      mieru.Transport `json:"-" toml:"-"`
+}
+type Bridge struct {
+	ctx            context.Context
+	cancel         context.CancelFunc
+	client         *mieru.Client
+	opts           Options
+	listener       net.Listener
+	mu             sync.Mutex
+	opened, closed bool
+	conns          map[net.Conn]bool
+	ready, done    chan struct{}
+	wg             sync.WaitGroup
+	once           sync.Once
+}
+
+func New(ctx context.Context, c *mieru.Client, o Options) (*Bridge, error) {
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
+	if c == nil {
+		return nil, errors.New("client is required")
+	}
+	if o.ListenAddress == "" {
+		o.ListenAddress = "127.0.0.1:0"
+	}
+	if o.Authentication == "" {
+		o.Authentication = "password"
+		var b [32]byte
+		if _, e := io.ReadFull(rand.Reader, b[:]); e != nil {
+			return nil, e
+		}
+		o.Username = hex.EncodeToString(b[:16])
+		o.Password = hex.EncodeToString(b[16:])
+	}
+	switch o.Authentication {
+	case "none":
+		h, _, e := net.SplitHostPort(o.ListenAddress)
+		if e != nil || !net.ParseIP(h).IsLoopback() {
+			return nil, errors.New("no-auth requires a loopback listen address")
+		}
+	case "password":
+		if len(o.Username) < 1 || len(o.Username) > 255 || len(o.Password) < 1 || len(o.Password) > 255 {
+			return nil, errors.New("local password authentication requires 1..255-byte credentials")
+		}
+	default:
+		return nil, errors.New("unknown local authentication")
+	}
+	var l net.Listener
+	var e error
+	if o.Transport.StreamListen != nil {
+		l, e = o.Transport.StreamListen(ctx, "tcp", o.ListenAddress)
+	} else {
+		l, e = (&net.ListenConfig{}).Listen(ctx, "tcp", o.ListenAddress)
+	}
+	if e != nil {
+		if l != nil {
+			l.Close()
+		}
+		return nil, e
+	}
+	if l == nil {
+		return nil, errors.New("local listen hook returned nil")
+	}
+	if e = ctx.Err(); e != nil {
+		l.Close()
+		return nil, e
+	}
+	life, cancel := context.WithCancel(ctx)
+	b := &Bridge{ctx: life, cancel: cancel, client: c, opts: o, listener: l, conns: map[net.Conn]bool{}, ready: make(chan struct{}), done: make(chan struct{})}
+	context.AfterFunc(life, func() { b.Close() })
+	return b, nil
+}
+func (b *Bridge) Addr() net.Addr { return b.listener.Addr() }
+func (b *Bridge) ProxyAddress() string {
+	if b.opts.Authentication == "none" {
+		return b.Addr().String()
+	}
+	return url.UserPassword(b.opts.Username, b.opts.Password).String() + "@" + b.Addr().String()
+}
+func (b *Bridge) Credentials() (string, string) { return b.opts.Username, b.opts.Password }
+func (b *Bridge) UpstreamIPs() []net.IP         { return b.client.UpstreamIPs() }
+func (b *Bridge) IPv6Unavailable() bool         { return false }
+func (b *Bridge) Open() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return mieru.ErrClosed
+	}
+	if b.opened {
+		return nil
+	}
+	if e := b.ctx.Err(); e != nil {
+		return e
+	}
+	b.opened = true
+	b.wg.Add(1)
+	go b.serve()
+	close(b.ready)
+	return nil
+}
+func (b *Bridge) WaitReady(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.done:
+		return mieru.ErrClosed
+	case <-b.ready:
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.closed {
+			return mieru.ErrClosed
+		}
+		return nil
+	}
+}
+func (b *Bridge) Close() error {
+	b.once.Do(func() {
+		b.mu.Lock()
+		b.closed = true
+		b.cancel()
+		b.listener.Close()
+		for c := range b.conns {
+			c.Close()
+		}
+		b.mu.Unlock()
+		b.wg.Wait()
+		close(b.done)
+	})
+	<-b.done
+	return nil
+}
+func (b *Bridge) CloseContext(ctx context.Context) error {
+	e := b.Close()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return e
+}
+func (b *Bridge) serve() {
+	defer b.wg.Done()
+	for {
+		c, e := b.listener.Accept()
+		if e != nil {
+			return
+		}
+		b.mu.Lock()
+		if b.closed || len(b.conns) >= 256 {
+			b.mu.Unlock()
+			c.Close()
+			continue
+		}
+		b.conns[c] = true
+		b.wg.Add(1)
+		b.mu.Unlock()
+		go func() {
+			defer b.wg.Done()
+			defer c.Close()
+			defer func() { b.mu.Lock(); delete(b.conns, c); b.mu.Unlock() }()
+			b.handle(c)
+		}()
+	}
+}
+func (b *Bridge) authenticate(c net.Conn) error {
+	var h [2]byte
+	if _, e := io.ReadFull(c, h[:]); e != nil {
+		return e
+	}
+	if h[0] != 5 || h[1] == 0 {
+		return socks.ErrFrame
+	}
+	methods := make([]byte, int(h[1]))
+	if _, e := io.ReadFull(c, methods); e != nil {
+		return e
+	}
+	selected := byte(255)
+	want := byte(2)
+	if b.opts.Authentication == "none" {
+		want = 0
+	}
+	for _, m := range methods {
+		if m == want {
+			selected = want
+		}
+	}
+	if e := wire.WriteFull(c, []byte{5, selected}); e != nil {
+		return e
+	}
+	if selected == 255 {
+		return socks.ErrFrame
+	}
+	if selected == 0 {
+		return nil
+	}
+	if _, e := io.ReadFull(c, h[:]); e != nil {
+		return e
+	}
+	if h[0] != 1 || h[1] == 0 {
+		return socks.ErrFrame
+	}
+	user := make([]byte, int(h[1]))
+	if _, e := io.ReadFull(c, user); e != nil {
+		return e
+	}
+	var n [1]byte
+	if _, e := io.ReadFull(c, n[:]); e != nil {
+		return e
+	}
+	pass := make([]byte, int(n[0]))
+	if _, e := io.ReadFull(c, pass); e != nil {
+		return e
+	}
+	status := byte(1)
+	if subtle.ConstantTimeCompare(user, []byte(b.opts.Username)) == 1 && subtle.ConstantTimeCompare(pass, []byte(b.opts.Password)) == 1 {
+		status = 0
+	}
+	if e := wire.WriteFull(c, []byte{1, status}); e != nil {
+		return e
+	}
+	if status != 0 {
+		return socks.ErrFrame
+	}
+	return nil
+}
+func reply(c net.Conn, code byte, a mieru.Addr) error {
+	v, e := socks.Request(code, a)
+	if e != nil {
+		return e
+	}
+	return wire.WriteFull(c, v)
+}
+func (b *Bridge) handle(c net.Conn) {
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if b.authenticate(c) != nil {
+		return
+	}
+	cmd, dst, e := socks.ReadRequest(c)
+	if e != nil {
+		return
+	}
+	c.SetDeadline(time.Time{})
+	ctx, cancel := context.WithCancel(b.ctx)
+	defer cancel()
+	switch cmd {
+	case 1:
+		out, e := b.client.Dial(ctx, "tcp", dst.String())
+		if e != nil {
+			_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
+			return
+		}
+		defer out.Close()
+		stop := context.AfterFunc(ctx, func() { out.Close(); c.Close() })
+		defer stop()
+		a, _ := socks.ParseAddr(c.LocalAddr().String())
+		if reply(c, 0, a) != nil {
+			return
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); _, _ = io.Copy(out, c); out.Close(); c.Close() }()
+		_, _ = io.Copy(c, out)
+		out.Close()
+		c.Close()
+		<-done
+	case 3:
+		b.associate(ctx, c)
+	default:
+		_ = reply(c, 7, mieru.Addr{Host: "0.0.0.0"})
+	}
+}
+func (b *Bridge) associate(ctx context.Context, c net.Conn) {
+	hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
+	remote, e := b.client.ListenPacketWithOptions(hctx, mieru.PacketOptions{AllowDomainAddresses: true})
+	hcancel()
+	if e != nil {
+		_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
+		return
+	}
+	defer remote.Close()
+	var relay net.PacketConn
+	if b.opts.Transport.PacketListen != nil {
+		relay, e = b.opts.Transport.PacketListen(ctx, "udp", "127.0.0.1:0")
+	} else {
+		relay, e = (&net.ListenConfig{}).ListenPacket(ctx, "udp", "127.0.0.1:0")
+	}
+	if e != nil {
+		_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
+		return
+	}
+	if relay == nil {
+		_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
+		return
+	}
+	defer relay.Close()
+	a, _ := socks.ParseAddr(relay.LocalAddr().String())
+	a.Host = "127.0.0.1"
+	if reply(c, 0, a) != nil {
+		return
+	}
+	var once sync.Once
+	end := func() { once.Do(func() { c.Close(); relay.Close(); remote.Close() }) }
+	stop := context.AfterFunc(ctx, end)
+	defer stop()
+	var mu sync.Mutex
+	var owner net.Addr
+	peer, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer end()
+		buf := make([]byte, 65536)
+		for {
+			n, src, e := relay.ReadFrom(buf)
+			if e != nil {
+				return
+			}
+			host, _, _ := net.SplitHostPort(src.String())
+			if host != peer {
+				continue
+			}
+			mu.Lock()
+			if owner == nil {
+				owner = src
+			}
+			ok := owner.String() == src.String()
+			mu.Unlock()
+			if !ok {
+				continue
+			}
+			dst, p, e := socks.ReadUDP(buf[:n])
+			if e != nil {
+				continue
+			}
+			if _, e = remote.WriteTo(p, dst); e != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		defer end()
+		buf := make([]byte, 65535)
+		for {
+			n, src, e := remote.ReadFrom(buf)
+			if e != nil {
+				return
+			}
+			dst, e := socks.ParseAddr(src.String())
+			if e != nil {
+				return
+			}
+			packet, e := socks.UDP(dst, buf[:n])
+			if e != nil {
+				return
+			}
+			mu.Lock()
+			to := owner
+			mu.Unlock()
+			if to == nil {
+				continue
+			}
+			if _, e = relay.WriteTo(packet, to); e != nil {
+				return
+			}
+		}
+	}()
+	var discard [256]byte
+	for {
+		if _, e = c.Read(discard[:]); e != nil {
+			break
+		}
+	}
+	end()
+	wg.Wait()
+}

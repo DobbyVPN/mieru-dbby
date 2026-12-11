@@ -1,0 +1,8 @@
+{
+  "client": {
+    "username": "alice",
+    "password": "test-only",
+    "servers": [{"host": "127.0.0.1", "ports": [{"port": 8964, "network": "tcp"}]}]
+  },
+  "socks": {"listenAddress": "127.0.0.1:1080", "authentication": "none"}
+}

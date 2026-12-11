@@ -1,0 +1,11 @@
+[server]
+listenAddress = "127.0.0.1"
+[[server.ports]]
+port = 8964
+network = "tcp"
+[[server.users]]
+name = "alice"
+password = "test-only"
+# Local demonstration only. Both default to false for deployments.
+allowLoopbackIP = true
+allowPrivateIP = true
