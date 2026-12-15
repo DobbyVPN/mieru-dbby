@@ -243,7 +243,7 @@ No stock binary, reference implementation, or external network was accessed in t
 | Go test files | 37 |
 | Python release-policy tests | 16 |
 | Go source lines (excluding tests and vendor) | 7712 |
-| Top-level tests | 171 |
+| Top-level tests | 172 |
 | Binary size | 6,384,123 bytes (6.09 MiB) |
 | Idle RSS | **not measured** |
 | RSS at stated concurrency | **not measured** |

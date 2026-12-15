@@ -895,7 +895,7 @@ The following repository counts describe the current implementation rather than 
 | Production Go files | 26 |
 | Go test files | 37 |
 | Go source lines (excluding tests and vendor) | 7712 |
-| Top-level tests | 171 |
+| Top-level tests | 172 |
 | Python release-policy tests | 16 |
 
 Add a measured-metrics table with placeholders explicitly marked **not measured** for binary size, idle RSS, RSS under stated concurrency, goroutine count, throughput, RTT/handshake latency, and impaired-UDP delivery. Later measurements must include hardware, OS, Go version, build options, load, directions, codec/transport and test date. Do not copy upstream performance claims.

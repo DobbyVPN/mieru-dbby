@@ -407,7 +407,7 @@ func (s *session) interrupt(err error) {
 	s.mu.Lock()
 	s.discardLocked()
 	if s.closed || s.closing {
-		if s.closed {
+		if s.closed && !s.aborting {
 			s.err = err
 		}
 		s.mu.Unlock()
