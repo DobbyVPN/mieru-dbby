@@ -238,7 +238,7 @@ No stock binary, reference implementation, or external network was accessed in t
 
 | Metric | Measurement |
 |---|---|
-| Tracked files | 88 |
+| Tracked files | 89 |
 | Production Go files | 26 |
 | Go test files | 37 |
 | Python release-policy tests | 16 |
