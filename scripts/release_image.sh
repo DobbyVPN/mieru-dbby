@@ -8,23 +8,23 @@ verify_index() {
   ' "$1" >/dev/null
 }
 verify_metadata() {
-  local ref="$1" arch variant
+  local ref="$1" arch variant config
   for arch in amd64 arm64 arm; do
     variant=''
     if [[ "$arch" == arm ]]; then variant=v7; fi
-    skopeo --override-os linux --override-arch "$arch" --override-variant "$variant" inspect --config "$ref" |
-      jq -e --arg commit "$COMMIT" --arg version "$TAG" --arg date "$DATE" '
+    config="$(skopeo --override-os linux --override-arch "$arch" --override-variant "$variant" inspect --config "$ref")" || return 1
+    jq -e --arg commit "$COMMIT" --arg version "$TAG" --arg date "$DATE" '
         .config.Labels["org.opencontainers.image.revision"] == $commit and
         .config.Labels["org.opencontainers.image.version"] == $version and
         .config.Labels["org.opencontainers.image.created"] == $date
-      ' >/dev/null
+      ' <<< "$config" >/dev/null || return 1
   done
 }
 # Return 0 for identical content, 3 for absent content, and fail closed otherwise.
 check_exact_tag() {
   local ref="$1" candidate="$2" remote
   if skopeo inspect --raw "$ref" > "$RELEASE_STATE_DIR/remote-index.json" 2> "$RELEASE_STATE_DIR/inspect-error"; then
-    remote="$(skopeo manifest-digest "$RELEASE_STATE_DIR/remote-index.json")"
+    remote="$(skopeo manifest-digest "$RELEASE_STATE_DIR/remote-index.json")" || return 1
     if [[ "$remote" != "$candidate" ]]; then
       printf 'Exact image tag differs: %s; refusing replacement\n' "$ref" >&2
       return 1
@@ -39,15 +39,30 @@ check_exact_tag() {
 }
 verify_remote() {
   local ref="$1" digest="$2"
-  skopeo inspect --raw "$ref" > "$RELEASE_STATE_DIR/published-index.json"
-  verify_index "$RELEASE_STATE_DIR/published-index.json"
-  test "$(skopeo manifest-digest "$RELEASE_STATE_DIR/published-index.json")" = "$digest"
+  skopeo inspect --raw "$ref" > "$RELEASE_STATE_DIR/published-index.json" || return 1
+  verify_index "$RELEASE_STATE_DIR/published-index.json" || return 1
+  test "$(skopeo manifest-digest "$RELEASE_STATE_DIR/published-index.json")" = "$digest" || return 1
 }
-# Recheck immediately before a write, including a partial-publication rerun.
-publish_exact_tag() {
+# Only this workflow's publish job is given package write permission. GitHub's
+# repository-wide workflow concurrency group serializes its runners; flock also
+# serializes callers on a runner. Neither mechanism locks independent GHCR writers.
+require_publication_authority() {
+  [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_JOB:-}" == publish &&
+     "${GITHUB_WORKFLOW_REF:-}" == "${GH_REPO:?}/.github/workflows/release.yml@"* &&
+     -n "${RELEASE_PUBLICATION_LOCK:-}" ]] || {
+    printf 'Publication requires the exclusive Release workflow publish job\n' >&2
+    return 1
+  }
+}
+# The lock covers observation, push and verification. GHCR/skopeo copy is an
+# unconditional write: registry ACLs must exclude other publication authorities.
+publish_exact_tag() (
+  require_publication_authority || return 1
+  exec 9>"$RELEASE_PUBLICATION_LOCK" || return 1
+  flock -x 9 || return 1
   local ref="$1" archive="$2" digest="$3" status
   if check_exact_tag "$ref" "$digest"; then return 0; else status=$?; fi
   if [[ "$status" != 3 ]]; then return "$status"; fi
-  skopeo copy --all --preserve-digests "$archive" "$ref"
+  skopeo copy --all --preserve-digests "$archive" "$ref" || return 1
   verify_remote "$ref" "$digest"
-}
+)

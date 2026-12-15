@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def measurements():
     paths = subprocess.check_output(
-        ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=ROOT).decode().split('\0')
+        ['git', 'ls-files', '--cached', '-z'], cwd=ROOT).decode().split('\0')
     paths = sorted({p for p in paths if p and (ROOT/p).is_file()})
     production = [p for p in paths if p.endswith('.go') and not p.endswith('_test.go')]
     tests = [p for p in paths if p.endswith('_test.go')]

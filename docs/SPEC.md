@@ -407,7 +407,7 @@ Low entropy:
 |---|---|---|
 | Underlay | one TCP connection, or one connected UDP socket, to one endpoint | one per accepted TCP connection; one per UDP listening socket, shared by all peers |
 | Session | a bidirectional byte stream identified by a 32-bit ID within its underlay | same |
-| Accept backlog | — | 64 ready sessions per underlay. When it is full, a UDP open request is dropped without registering, ACKing or recording the source (the client retransmits). TCP intake blocks instead, cancellable by underlay shutdown and the first-admission authentication deadline. Global session-capacity exhaustion receives a status-1 TCP close; UDP opens are dropped for retry. |
+| Accept backlog | — | 64 pending SOCKS setups per underlay, held until a successful SOCKS reply or setup termination. When it is full, a UDP open request is dropped without registering, ACKing or recording the source (the client retransmits). TCP intake blocks instead, cancellable by underlay shutdown and the first-admission authentication deadline. Global session-capacity exhaustion receives a status-1 TCP close; UDP opens are dropped for retry. |
 
 ### 4.2 Session IDs
 
@@ -427,7 +427,7 @@ States only move forward: `INIT → ATTACHED → ESTABLISHED → CLOSED`.
 |---|---|---|
 | Added to underlay | → ATTACHED | → ATTACHED (created when the open request arrives) |
 | First application Write | Queue an open request. If low entropy is OFF and the write is ≤ 1024 bytes, the request carries the whole write as payload and Write returns its length; otherwise the payload is 0 and the bytes follow as data. | — |
-| Open request received | — | Check quota. If exhausted, set status 1 and close gracefully. Otherwise queue an open response (no payload) and move to ESTABLISHED. |
+| Open request received | — | Check quota. If exhausted, set status 1 and close gracefully. Otherwise admit the opening payload into the receive buffer, then register the session, queue an open response (no payload) and move to ESTABLISHED. A UDP payload-admission failure drops the open without registration or response so it can be retried. |
 | TCP: the reader consumes the open response | → ESTABLISHED | — |
 | UDP: an open response OR any data segment arrives | → ESTABLISHED | — |
 | UDP while ATTACHED | Only the open request may be sent; ACKs and heartbeats are suppressed; data waits | — |
@@ -889,12 +889,12 @@ The following repository counts describe the current implementation rather than 
 
 | Metric | Count |
 |---|---:|
-| Tracked files | 83 |
+| Tracked files | 84 |
 | Production Go files | 26 |
-| Go test files | 32 |
-| Go source lines (excluding tests and vendor) | 7351 |
-| Top-level tests | 125 |
-| Python release-policy tests | 7 |
+| Go test files | 33 |
+| Go source lines (excluding tests and vendor) | 7469 |
+| Top-level tests | 137 |
+| Python release-policy tests | 14 |
 
 Add a measured-metrics table with placeholders explicitly marked **not measured** for binary size, idle RSS, RSS under stated concurrency, goroutine count, throughput, RTT/handshake latency, and impaired-UDP delivery. Later measurements must include hardware, OS, Go version, build options, load, directions, codec/transport and test date. Do not copy upstream performance claims.
 

@@ -18,7 +18,8 @@ on:
 permissions:
   contents: read
 
-# Keep every queued release and serialize updates to rolling aliases.
+# This is the sole workflow allowed packages: write. Serialize all publication,
+# including exact tags and rolling aliases, across tags and manual requests.
 concurrency:
   group: mieru-dbby-release
   queue: max
@@ -104,6 +105,21 @@ jobs:
           go test -race -count=1 ./...
           CGO_ENABLED=0 go build ./...
           python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+  windows-readiness:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+      - name: Test Windows readiness publication and cleanup
+        run: go test ./cmd/mieru-dbby -run 'TestReady' -count=1
 
   binaries:
     needs: [prepare, test]
@@ -233,17 +249,26 @@ jobs:
                 (if .variant then "/" + .variant else "" end)
               ] | sort == ["linux/amd64", "linux/arm/v7", "linux/arm64"]
             '
-          skopeo --override-os linux --override-arch amd64 copy \
-            oci-archive:image/mieru-dbby.oci.tar docker-daemon:mieru-dbby:smoke
 
-      - name: Smoke test packaged server lifecycle
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          platforms: arm64,arm
+
+      - name: Execute packaged application on every image architecture
         env:
           VERSION: ${{ needs.prepare.outputs.tag }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
           DATE: ${{ needs.prepare.outputs.date }}
         run: |
           set -euo pipefail
-          bash scripts/docker_smoke.sh
+          for arch in amd64 arm64 arm; do
+            variant=''
+            platform="linux/$arch"
+            if [[ "$arch" == arm ]]; then variant=v7; platform=linux/arm/v7; fi
+            skopeo --override-os linux --override-arch "$arch" --override-variant "$variant" copy \
+              oci-archive:image/mieru-dbby.oci.tar docker-daemon:mieru-dbby:smoke
+            SMOKE_PLATFORM="$platform" bash scripts/docker_smoke.sh
+          done
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -258,7 +283,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: read
+      # Push access is required to see drafts; preflight makes no mutations.
+      contents: write
       packages: read
     env:
       GH_TOKEN: ${{ github.token }}
@@ -292,7 +318,7 @@ jobs:
           bash scripts/release_preflight.sh
 
   publish:
-    needs: [prepare, binaries, docker, preflight]
+    needs: [prepare, binaries, docker, preflight, windows-readiness]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15

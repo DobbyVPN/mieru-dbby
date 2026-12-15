@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export RELEASE_PUBLICATION_LOCK="${RUNNER_TEMP:?}/mieru-dbby-release.lock"
+source scripts/release_image.sh
+require_publication_authority
 export RELEASE_STATE_DIR
 RELEASE_STATE_DIR="$(mktemp -d)"
 export REGISTRY_AUTH_FILE="$RELEASE_STATE_DIR/registry-auth.json"

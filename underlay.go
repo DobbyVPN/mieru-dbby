@@ -47,7 +47,10 @@ func (m *frameMutex) channel() chan struct{} {
 func (m *frameMutex) Lock()   { m.channel() <- struct{}{} }
 func (m *frameMutex) Unlock() { <-m.channel() }
 
-func (u *underlay) lockFrame(s *session, application bool) error {
+func (u *underlay) lockFrame(ctx context.Context, s *session, application bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	gate := u.writeMu.channel()
 	for {
 		s.mu.Lock()
@@ -69,7 +72,7 @@ func (u *underlay) lockFrame(s *session, application bool) error {
 			acquired = true
 		case <-changed:
 		case <-expiry: // Re-read the deadline: it may have been extended.
-		case <-u.ctx.Done():
+		case <-ctx.Done():
 			if timer != nil {
 				timer.Stop()
 			}
@@ -193,7 +196,13 @@ func (u *underlay) sendNew(s *session, m wire.Metadata, b []byte) error {
 }
 func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate bool) error {
 	application := m.Type == 2 || m.Type == 6 || m.Type == 7 || m.Type >= 10
-	if err := u.lockFrame(s, application); err != nil {
+	ctx := u.ctx
+	if !application {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	if err := u.lockFrame(ctx, s, application); err != nil {
 		return err
 	}
 	defer u.writeMu.Unlock()
@@ -204,7 +213,7 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 	u.last = time.Now()
 	u.mu.Unlock()
 	s.mu.Lock()
-	if s.closed && m.Type != 5 {
+	if s.closed && m.Type != 4 && m.Type != 5 {
 		s.mu.Unlock()
 		return ErrClosed
 	}
@@ -658,7 +667,12 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 				return ctx.Err()
 			}
 		}
-		defer func() { <-admission }()
+		releaseAdmission := true
+		defer func() {
+			if releaseAdmission {
+				<-admission
+			}
+		}()
 		u.mu.Lock()
 		if u.closed || ctx.Err() != nil {
 			u.mu.Unlock()
@@ -678,7 +692,8 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 			u.r.sessions.Add(-1)
 			u.mu.Unlock()
 			if errors.Is(err, ErrClosed) {
-				return err
+				// Draining refuses new admissions without stopping siblings.
+				return nil
 			}
 			tmp := newSession(u, m.ID, peer, key, user)
 			defer tmp.cancel()
@@ -693,6 +708,8 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 		s = newSession(u, m.ID, peer, key, user)
 		s.usage = usage
 		s.proxyActive = true
+		s.admissionRelease = func() { <-admission }
+		releaseAdmission = false
 		defer func() {
 			if !handedOff {
 				s.discard()
@@ -701,13 +718,25 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 		}()
 		u.r.track(s)
 		s.opened = true
+		u.mu.Unlock()
+		// Admission owns the opening payload before publishing a live session.
+		// A dropped UDP open leaves no registration, response or tombstone.
+		if e := s.receiveContext(ctx, seg); e != nil {
+			s.finalize(e)
+			if u.udp && errors.Is(e, ErrCapacity) {
+				return nil
+			}
+			return e
+		}
+		u.mu.Lock()
+		if u.closed || ctx.Err() != nil || u.sessions[id] != nil {
+			u.mu.Unlock()
+			s.finalize(ErrClosed)
+			return ctx.Err()
+		}
 		s.established = true
 		u.sessions[id] = s
 		u.mu.Unlock()
-		if e := s.receiveContext(ctx, seg); e != nil {
-			s.abort(e)
-			return e
-		}
 		if u.udp {
 			u.r.wg.Add(1)
 			go s.run()

@@ -227,7 +227,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (runErr erro
 }
 
 // A same-directory hard link publishes a complete inode with atomic no-replace
-// semantics. Keep it open until cleanup to prevent inode-identity reuse.
+// semantics. Keep the temporary link until cleanup to preserve inode identity.
 func writeReady(path string, data []byte) (func(), error) {
 	tmp, e := os.CreateTemp(filepath.Dir(path), ".mieru-ready-*")
 	if e != nil {
@@ -235,9 +235,10 @@ func writeReady(path string, data []byte) (func(), error) {
 	}
 	published := false
 	defer func() {
-		os.Remove(tmp.Name())
+		// Windows cannot unlink a file while this handle is open.
+		tmp.Close()
 		if !published {
-			tmp.Close()
+			os.Remove(tmp.Name())
 		}
 	}()
 	if e = tmp.Chmod(0600); e == nil {
@@ -263,7 +264,7 @@ func writeReady(path string, data []byte) (func(), error) {
 			if now, err := os.Lstat(path); err == nil && os.SameFile(owned, now) {
 				os.Remove(path)
 			}
-			tmp.Close()
+			os.Remove(tmp.Name())
 		})
 	}, nil
 }

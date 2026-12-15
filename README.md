@@ -63,7 +63,11 @@ docker run -d \
   ghcr.io/dobbyvpn/mieru-dbby:latest
 ```
 
-Match the published TCP or UDP ports to your server configuration. Exact image tags are immutable by manifest digest: reruns skip identical content and refuse differing images even when labels match. Build-metadata SemVer releases receive exact tags only and never move rolling aliases. Dry runs execute artifact, remote-tag, alias, image-metadata and digest preflight checks with read-only permissions. Publication repeats those checks before writing. Release image timestamps use the commit's `SOURCE_DATE_EPOCH`; runtime images include license, provenance and builder `go version` evidence. CI and releases share a container lifecycle smoke test and a packaged client/server application exchange.
+Match the published TCP or UDP ports to your server configuration. The Release workflow is the sole automated publisher: its repository-wide concurrency group serializes exact-tag and alias writes, and the publication script accepts only its `publish` job. Exact-tag reruns skip identical digests and refuse existing differing content; every push checks the resulting remote digest.
+
+This is workflow-level exclusion, **not registry-side atomic compare-and-swap or immutable GHCR tags**. `skopeo copy` writes tags unconditionally. An independent registry writer can race the check and be overwritten before verification, or replace a tag after verification. Package administrators must [configure GHCR access](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) to grant Actions write access only to this repository, remove inherited/user/team write grants and other publishing credentials, and keep `packages: write` exclusive to this workflow's publication job. Administrators remain able to change those permissions. Pin a manifest digest when registry-level identity is required.
+
+Build-metadata SemVer releases receive exact tags only and never move rolling aliases. Dry runs execute non-mutating artifact, remote-tag, alias, image-metadata and digest checks. Preflight requires repository contents write permission to see draft releases and fails if push access is unavailable; publication repeats it before writing. Release image timestamps use the commit's `SOURCE_DATE_EPOCH`; runtime images include license, provenance and builder `go version` evidence. CI and releases share a container lifecycle smoke test and a packaged client/server application exchange. Releases execute it on amd64, arm64 and ARMv7 (ARM execution uses QEMU on the amd64 runner).
 
 ```sh
 docker logs mieru-dbby
@@ -234,12 +238,12 @@ No stock binary, reference implementation, or external network was accessed in t
 
 | Metric | Measurement |
 |---|---|
-| Tracked files | 83 |
+| Tracked files | 84 |
 | Production Go files | 26 |
-| Go test files | 32 |
-| Python release-policy tests | 7 |
-| Go source lines (excluding tests and vendor) | 7351 |
-| Top-level tests | 125 |
+| Go test files | 33 |
+| Python release-policy tests | 14 |
+| Go source lines (excluding tests and vendor) | 7469 |
+| Top-level tests | 137 |
 | Binary size | 6,384,123 bytes (6.09 MiB) |
 | Idle RSS | **not measured** |
 | RSS at stated concurrency | **not measured** |

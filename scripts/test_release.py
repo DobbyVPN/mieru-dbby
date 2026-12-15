@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,6 +9,12 @@ import unittest
 from release_policy import aliases, artifacts, assets, validate, SUFFIXES
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def publication_env(directory):
+    return dict(GITHUB_ACTIONS='true', GITHUB_JOB='publish', GH_REPO='test/repo',
+                GITHUB_WORKFLOW_REF='test/repo/.github/workflows/release.yml@refs/heads/main',
+                RELEASE_PUBLICATION_LOCK=str(directory/'publication.lock'))
 
 
 def release(tag, draft=False, prerelease=False):
@@ -105,7 +112,8 @@ else: sys.exit(2)
             (directory/'candidate').write_bytes(data)
             digest = 'sha256:'+hashlib.sha256(data).hexdigest()
             env = dict(os.environ, PATH=f'{directory}:'+os.environ['PATH'], RELEASE_STATE_DIR=temp,
-                       COMMIT='a'*40, TAG='v1.2.3', DATE='2026-01-01T00:00:00Z', MODE='normal', DIGEST=digest)
+                       COMMIT='a'*40, TAG='v1.2.3', DATE='2026-01-01T00:00:00Z', MODE='normal', DIGEST=digest,
+                       **publication_env(directory))
             command = 'set -euo pipefail; source scripts/release_image.sh; publish_exact_tag docker://test:v1.2.3 archive "$DIGEST"'
             def run(ok):
                 result = subprocess.run(['bash', '-c', command], cwd=ROOT, env=env, capture_output=True, text=True)
@@ -144,6 +152,7 @@ args=sys.argv[1:]
 if args[0]!='api': raise SystemExit('unexpected remote mutation')
 if any('/git/ref/tags/' in arg for arg in args):
  print(json.dumps({'type':'commit','sha':os.environ['REMOTE_COMMIT']}))
+elif args[1]=='repos/test/repo': print(os.environ.get('PUSH_ACCESS','true'))
 elif any('/releases?' in arg for arg in args): print('[[]]')
 else: raise SystemExit('unexpected API request')
 ''')
@@ -177,6 +186,9 @@ else: raise SystemExit('unexpected registry mutation')
             state = directory/'state'
             self.assertEqual((state/'rolling-aliases.txt').read_text(), '1.2\n1\nlatest\n')
             self.assertEqual(len((state/'missing-assets.txt').read_text().splitlines()), 8)
+            env['PUSH_ACCESS'] = 'false'
+            run(False)  # A draft-hidden listing must never be treated as absence.
+            env['PUSH_ACCESS'] = 'true'
             env['REMOTE_COMMIT'] = 'b'*40
             run(False)
             env['REMOTE_COMMIT'] = 'a'*40
@@ -191,12 +203,18 @@ else: raise SystemExit('unexpected registry mutation')
         preflight = workflow.split('\n  preflight:\n')[1].split('\n  publish:\n')[0]
         publish = workflow.split('\n  publish:\n')[1]
         self.assertNotIn('\n    if:', preflight)
-        self.assertIn('contents: read', preflight)
+        self.assertIn('contents: write', preflight)
         self.assertIn('packages: read', preflight)
         self.assertIn('bash scripts/release_preflight.sh', preflight)
-        self.assertIn('needs: [prepare, binaries, docker, preflight]', publish)
+        self.assertIn('needs: [prepare, binaries, docker, preflight, windows-readiness]', publish)
         self.assertIn("if: needs.prepare.outputs.publish == 'true'", publish)
         self.assertIn('bash scripts/release_publish.sh', publish)
+        self.assertIn('packages: write', publish)
+        # Every repository publisher must share the same exclusion boundary.
+        writers = sum(len(re.findall(r'^\s+packages:\s+write\s*$', path.read_text(), re.M))
+                      for path in (ROOT/'.github/workflows').glob('*.yml'))
+        self.assertEqual(writers, 1, 'another workflow can bypass publication serialization')
+        self.assertIn('concurrency:\n  group: mieru-dbby-release\n  queue: max', workflow)
         self.assertIn('SOURCE_DATE_EPOCH', workflow)
         self.assertIn('rewrite-timestamp=true', workflow)
         ci = (ROOT/'.github/workflows/ci.yml').read_text()

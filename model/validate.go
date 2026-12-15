@@ -203,10 +203,17 @@ func ValidateServer(c *ServerConfig) error {
 	if len(c.DNS.Hosts) > 4096 {
 		return Invalid("dns.hosts", "more than 4096 entries")
 	}
-	for _, v := range c.DNS.Hosts {
+	hosts := make(map[string]string, len(c.DNS.Hosts))
+	for k, v := range c.DNS.Hosts {
+		key := strings.TrimSuffix(strings.ToLower(k), ".")
+		if _, exists := hosts[key]; exists {
+			return Invalid("dns.hosts", "ambiguous normalized hostname")
+		}
+		hosts[key] = v
 		if net.ParseIP(v) == nil {
 			return Invalid("dns.hosts", "values must be IP literals")
 		}
 	}
+	c.DNS.Hosts = hosts
 	return nil
 }

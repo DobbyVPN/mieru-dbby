@@ -145,14 +145,21 @@ retry:
 		}
 	}
 	c.underlays = keep
-	for _, old := range retired {
-		old.cancel()
-		if old.conn != nil {
-			old.conn.Close()
+	if len(retired) > 0 {
+		// Socket hooks may call back into the client. Close detached sockets
+		// outside mu, then retry selection against the current underlay set.
+		c.r.sessions.Add(-1)
+		c.mu.Unlock()
+		for _, old := range retired {
+			old.cancel()
+			if old.conn != nil {
+				old.conn.Close()
+			}
+			if old.pc != nil {
+				old.pc.Close()
+			}
 		}
-		if old.pc != nil {
-			old.pc.Close()
-		}
+		goto retry
 	}
 	n, e := trafficpattern.Uniform(len(usable)*f + 1)
 	if e != nil {
@@ -193,11 +200,11 @@ retry:
 		c.changed = make(chan struct{})
 		c.workers.Done()
 		if e != nil || c.closed || c.draining {
+			c.r.sessions.Add(-1)
+			c.mu.Unlock()
 			if u != nil {
 				u.stop()
 			}
-			c.r.sessions.Add(-1)
-			c.mu.Unlock()
 			if e != nil {
 				return nil, e
 			}
@@ -354,7 +361,7 @@ func (c *Client) proxy(ctx context.Context, cmd byte, a Addr, deferHandshake boo
 		p.state.Lock()
 		defer p.state.Unlock()
 		if !p.finished {
-			s.abort(ctx.Err())
+			s.interrupt(ctx.Err())
 		}
 	})
 	if deferHandshake {
@@ -364,7 +371,8 @@ func (c *Client) proxy(ctx context.Context, cmd byte, a Addr, deferHandshake boo
 		e = p.handshake()
 	}
 	if e != nil {
-		p.Close()
+		p.stop()
+		s.interrupt(e)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -413,7 +421,7 @@ func (p *proxyConn) Write(b []byte) (int, error) {
 			p.session.mu.Unlock()
 			if !uncommitted {
 				p.pending = nil
-				p.session.abort(e)
+				p.session.interrupt(e)
 			}
 			return n, e
 		}
@@ -458,7 +466,7 @@ func (p *proxyConn) Read(b []byte) (int, error) {
 	p.readLock.Lock()
 	defer p.readLock.Unlock()
 	if e := p.handshake(); e != nil {
-		p.session.abort(e)
+		p.session.interrupt(e)
 		return 0, e
 	}
 	return p.session.Read(b)
@@ -489,6 +497,16 @@ type packetStream struct {
 	rm, wm      sync.Mutex
 }
 
+// Interrupted framing invalidates the association. Local teardown must finish
+// without waiting for a sibling's TCP frame or an application write.
+func (p *packetStream) interrupt(err error) {
+	if c, ok := p.Conn.(interface{ interrupt(error) }); ok {
+		c.interrupt(err)
+	} else {
+		_ = p.Conn.Close()
+	}
+}
+
 func (p *packetStream) WriteTo(b []byte, a net.Addr) (int, error) {
 	p.wm.Lock()
 	defer p.wm.Unlock()
@@ -510,7 +528,7 @@ func (p *packetStream) WriteTo(b []byte, a net.Addr) (int, error) {
 	}
 	if e != nil {
 		if n > 0 {
-			p.Conn.Close()
+			p.interrupt(e)
 		}
 		return 0, e
 	}
@@ -523,7 +541,7 @@ func (p *packetStream) ReadFrom(b []byte) (int, net.Addr, error) {
 	v, e := socks.ReadFrame(reader)
 	if e != nil {
 		if reader.n > 0 {
-			p.Conn.Close()
+			p.interrupt(e)
 		}
 		return 0, nil, e
 	}

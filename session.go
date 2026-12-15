@@ -22,6 +22,8 @@ type outgoing struct {
 	attempts, dups int
 }
 type session struct {
+	admissionRelease                              func()
+	admissionOnce                                 sync.Once
 	usage                                         *usage
 	ctx                                           context.Context
 	cancel                                        context.CancelFunc
@@ -333,6 +335,7 @@ func (s *session) finalize(e error) {
 	close(s.done)
 	s.signal()
 	s.mu.Unlock()
+	s.finishAdmission()
 	s.u.remove(s)
 	s.mu.Lock()
 	s.releasePermit()
@@ -363,7 +366,15 @@ func (s *session) releasePermit() {
 		s.u.r.releaseSession(s)
 	}
 }
+func (s *session) finishAdmission() {
+	s.admissionOnce.Do(func() {
+		if s.admissionRelease != nil {
+			s.admissionRelease()
+		}
+	})
+}
 func (s *session) proxyDone() {
+	s.finishAdmission()
 	s.mu.Lock()
 	s.proxyActive = false
 	s.releasePermit()
@@ -374,6 +385,45 @@ func (s *session) writeError() error {
 		return s.err
 	}
 	return ErrClosed
+}
+
+// interrupt releases local ownership immediately. A bounded, owned worker sends
+// the terminal control after any in-flight frame, preserving sibling framing.
+func (s *session) interrupt(err error) {
+	s.mu.Lock()
+	if s.closed || s.closing {
+		s.mu.Unlock()
+		return
+	}
+	s.closing = true
+	s.cancel()
+	s.discardLocked()
+	var m wire.Metadata
+	notify := !s.closeAttempted && (s.u.server != nil || s.openSent) && s.u.ctx.Err() == nil
+	if notify {
+		var e error
+		m, e = s.next(4)
+		notify = e == nil
+		s.closeAttempted = true
+	}
+	s.signal()
+	s.mu.Unlock()
+	if notify {
+		// stop publishes closed under this lock before shutdown waits on wg.
+		s.u.mu.Lock()
+		notify = !s.u.closed && s.u.ctx.Err() == nil
+		if notify {
+			s.u.r.wg.Add(1)
+		}
+		s.u.mu.Unlock()
+	}
+	s.finalize(err)
+	if notify {
+		go func() {
+			defer s.u.r.wg.Done()
+			_ = s.u.send(s, m, nil)
+		}()
+	}
 }
 
 // abort sends at most one close, using the sequence already reserved by Close.
@@ -668,8 +718,18 @@ func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
 		s.mu.Unlock()
 		return nil
 	}
-	if uint64(m.Seq)-uint64(s.recv) >= 4096 || len(s.reorder)+len(s.incoming) >= 4096 || s.inBytes+s.outBytes+len(seg.Body) > s.u.recvLimit || !s.u.r.reserve(len(seg.Body)) {
+	// Future fragments must leave one maximum-size fragment and one queue slot
+	// for recv. Otherwise a full reorder queue can permanently reject the gap.
+	byteLimit, slots := s.u.recvLimit, 4096
+	if m.Seq > s.recv {
+		byteLimit -= wire.MaxFragment(true, s.u.mtu, 0)
+		slots--
+	}
+	if uint64(m.Seq)-uint64(s.recv) >= 4096 || len(s.reorder)+len(s.incoming) >= slots || s.inBytes+s.outBytes+len(seg.Body) > byteLimit || !s.u.r.reserve(len(seg.Body)) {
 		s.mu.Unlock()
+		if m.Type == 2 {
+			return ErrCapacity
+		}
 		return nil
 	}
 	s.reorder[m.Seq] = seg

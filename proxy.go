@@ -173,6 +173,7 @@ func (s *Server) connectProxy(ctx context.Context, c *session, dst Addr) {
 	if s.reply(c, 0, a) != nil {
 		return
 	}
+	c.finishAdmission()
 	done := make(chan struct{})
 	go func() { defer close(done); _, _ = io.Copy(out, c); out.Close() }()
 	_, _ = io.Copy(c, out)
@@ -199,6 +200,7 @@ func (s *Server) udpProxy(ctx context.Context, c *session) {
 	if s.reply(c, 0, Addr{Host: "0.0.0.0", Port: n}) != nil {
 		return
 	}
+	c.finishAdmission()
 	var mu sync.Mutex
 	headers := map[string][]byte{}
 	order := []string{}

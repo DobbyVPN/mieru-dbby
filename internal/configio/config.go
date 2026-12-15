@@ -318,6 +318,10 @@ func value(s string) (any, error) {
 	if strings.ContainsAny(s, "._:eE") {
 		return nil, errors.New("unsupported TOML numeric or date value")
 	}
+	digits := strings.TrimPrefix(strings.TrimPrefix(s, "+"), "-")
+	if len(digits) > 1 && digits[0] == '0' {
+		return nil, errors.New("leading zero in TOML decimal integer")
+	}
 	n, e := strconv.ParseInt(s, 10, 64)
 	if e != nil {
 		return nil, errors.New("unsupported TOML value")
@@ -348,7 +352,7 @@ func descend(root map[string]any, p []string) (map[string]any, error) {
 	}
 	return m, nil
 }
-func assignment(m map[string]any, s string, definitions map[string]bool) error {
+func assignment(m map[string]any, s string, definitions map[string]string) error {
 	p, e := splitOutside(s, '=')
 	if e != nil || len(p) != 2 {
 		return errors.New("invalid TOML assignment")
@@ -359,7 +363,11 @@ func assignment(m map[string]any, s string, definitions map[string]bool) error {
 	}
 	for _, key := range ks[:len(ks)-1] {
 		if definitions != nil {
-			definitions[fmt.Sprintf("%p/%s", m, key)] = true
+			id := fmt.Sprintf("%p/%s", m, key)
+			if definitions[id] == "table" {
+				return errors.New("dotted key redefines explicit TOML table")
+			}
+			definitions[id] = "dotted"
 		}
 		m, e = descend(m, []string{key})
 		if e != nil {
@@ -383,7 +391,7 @@ func TOML(b []byte) (any, error) {
 	}
 	root := map[string]any{}
 	cur := root
-	tables := map[string]bool{}
+	tables := map[string]string{}
 	scan := bufio.NewScanner(bytes.NewReader(b))
 	scan.Buffer(make([]byte, 4096), MaxInput)
 	line := 0
@@ -447,10 +455,13 @@ func TOML(b []byte) (any, error) {
 				parent[k] = append(a, cur)
 			} else {
 				key := fmt.Sprintf("%p/%s", parent, k)
-				if tables[key] {
+				if tables[key] != "" {
 					return nil, errors.New("duplicate TOML table")
 				}
-				tables[key] = true
+				if _, array := parent[k].(tableArray); array {
+					return nil, errors.New("array table redefined as TOML table")
+				}
+				tables[key] = "table"
 				cur, e = descend(parent, []string{k})
 				if e != nil {
 					return nil, e

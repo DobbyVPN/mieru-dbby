@@ -269,3 +269,56 @@ func TestRoleParsingAndStartupUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestFlagValuesNamedLikeRolesSelectPositionalRole(t *testing.T) {
+	// The filename itself is a role token. Server-only option validation tells
+	// us which role was selected, before decoding this deliberately empty file.
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err = os.WriteFile(filepath.Join(dir, "client"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(old)
+	for _, args := range [][]string{
+		{"-config", "client", "server", "-format", "json", "-socks-ready-file", "ready"},
+		{"-config=client", "server", "-format", "json", "-socks-ready-file", "ready"},
+		{"server", "-config", "client", "-format", "json", "-socks-ready-file", "ready"},
+	} {
+		var stdout, stderr bytes.Buffer
+		err := run(context.Background(), args, &stdout, &stderr)
+		if err == nil || err.Error() != "-socks-ready-file is only supported for client" {
+			t.Fatal("selected wrong role", args, err)
+		}
+	}
+}
+
+func TestReadyCleanupClosesHandlesAndPreservesReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ready")
+	cleanup, err := writeReady(path, []byte(`{"ready":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This removal also proves writeReady retained no Windows handle preventing
+	// deletion of the published link. The temporary link preserves identity.
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "replacement" {
+		t.Fatal("cleanup removed replacement", string(data), err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 1 {
+		t.Fatal("temporary readiness artifact leaked", entries, err)
+	}
+}

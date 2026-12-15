@@ -73,3 +73,26 @@ func TestTOMLInlineDefinitionConflicts(t *testing.T) {
 		}
 	}
 }
+
+func TestTOMLTableKindsAndDecimalSyntax(t *testing.T) {
+	for _, text := range []string{
+		"[[users]]\nname='alice'\n[users]\npassword='abc'",
+		"[fruit]\napple.color='red'\n[fruit.apple.texture]\nsmooth=true\n[fruit]\napple.taste='sweet'",
+		"[fruit.apple]\ncolor='red'\n[fruit]\napple.taste='sweet'",
+		"port=08964", "port=+08964", "port=-01",
+	} {
+		if _, err := TOML([]byte(text)); err == nil {
+			t.Fatal("accepted invalid TOML", text)
+		}
+	}
+	for _, text := range []string{
+		"port=0", "port=8964", "port=+8964", "port=-1",
+		"[a.b]\nx=1\n[a]\ny=2",
+		"[a]\nb.x=1\nb.y=2",
+		"[[a]]\n[a.b]\nx=1\n[[a]]\n[a.b]\nx=2",
+	} {
+		if _, err := TOML([]byte(text)); err != nil {
+			t.Fatal("rejected valid TOML", text, err)
+		}
+	}
+}

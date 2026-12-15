@@ -11,7 +11,6 @@ import (
 	"net"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -185,15 +184,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
-	hosts := map[string]string{}
-	for k, v := range cfg.DNS.Hosts {
-		key := strings.TrimSuffix(strings.ToLower(k), ".")
-		if _, exists := hosts[key]; exists {
-			return nil, model.Invalid("dns.hosts", "ambiguous normalized hostname")
-		}
-		hosts[key] = v
-	}
-	cfg.DNS.Hosts = hosts
 	g, e := buildRegistry(cfg.Users)
 	if e != nil {
 		return nil, e

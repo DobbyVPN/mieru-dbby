@@ -125,57 +125,71 @@ func TestTCPAdmissionBackpressureAndRefusal(t *testing.T) {
 	}
 }
 
+// Neither generation permits an admission with old credentials: the old quota
+// is exhausted; the replacement password is different and has no quotas. A
+// split credential/quota check can erase the old counters and accept anyway.
 func TestReloadAdmissionIsAtomic(t *testing.T) {
-	original := User{Name: "alice", Password: "test-only", AllowLoopbackIP: true, Quotas: []Quota{{Days: 1, Megabytes: 2}}}
-	revoked := User{Name: "alice", Password: "changed", Quotas: []Quota{{Days: 2, Megabytes: 1}}}
-	server, err := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{original}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	server.account("alice", 2<<20, 0)
-	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 200; i++ {
-			for _, u := range []User{revoked, original} {
-				if err := server.SetUsers([]User{u}); err != nil {
-					errs <- err
-					return
-				}
-			}
+	for trial := 0; trial < 100; trial++ {
+		original := User{Name: "alice", Password: "old-test", Quotas: []Quota{{Days: 1, Megabytes: 1}}}
+		server, err := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{original}})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 400; i++ {
-			user, v, err := server.admitUser(original)
-			if err == nil {
-				if user.Password != original.Password || !user.AllowLoopbackIP || len(user.Quotas) != 1 || user.Quotas[0].Megabytes != 2 {
-					errs <- errors.New("mixed credential/policy generations")
-					return
-				}
-				server.account(user.Name, 1, 1)
-				server.releaseUsage(user.Name, v)
-			}
-			// Revoked's quota is already exhausted whenever its credential is current.
-			_, v, err = server.admitUser(revoked)
-			if err == nil {
-				server.releaseUsage(revoked.Name, v)
-				errs <- errors.New("admitted exhausted replacement policy")
-				return
-			}
+		_, pin, err := server.admitUser(original)
+		if err != nil {
+			t.Fatal("healthy original admission failed", err)
 		}
-	}()
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
-	}
-	if server.usage["alice"].active != 0 {
-		t.Fatal("reload lost accounting references")
+		server.releaseUsage(original.Name, pin)
+		server.account("alice", 3<<20, 0)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		failures := make(chan struct{}, 64)
+		for i := 0; i < 64; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for j := 0; j < 20; j++ {
+					_, v, err := server.admitUser(original)
+					if err == nil {
+						server.releaseUsage(original.Name, v)
+						failures <- struct{}{}
+						return
+					}
+				}
+			}()
+		}
+		// Queue admission contenders before the reload. Contention forces
+		// separate credential/quota locks to compete with publication, rather
+		// than letting every tiny operation finish before the reloader runs.
+		server.mu.Lock()
+		close(start)
+		time.Sleep(time.Millisecond)
+		wg.Add(1)
+		reloaded := make(chan error, 1)
+		replacement := User{Name: "alice", Password: "new-test"}
+		go func() { defer wg.Done(); reloaded <- server.SetUsers([]User{replacement}) }()
+		time.Sleep(time.Millisecond)
+		server.mu.Unlock()
+		wg.Wait()
+		if err := <-reloaded; err != nil {
+			t.Fatal(err)
+		}
+		_, pin, err = server.admitUser(replacement)
+		if err != nil {
+			t.Fatal("healthy replacement admission failed", err)
+		}
+		server.releaseUsage(replacement.Name, pin)
+		server.mu.Lock()
+		active := server.usage[replacement.Name].active
+		server.mu.Unlock()
+		server.Close()
+		if active != 0 {
+			t.Fatal("admission leaked usage references", active)
+		}
+		if len(failures) > 0 {
+			t.Fatal("admitted credentials that were never eligible in either registry generation")
+		}
 	}
 }
 

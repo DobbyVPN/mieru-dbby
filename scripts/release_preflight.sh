@@ -15,6 +15,9 @@ for ((i = 0; i < 10; i++)); do
 done
 test "$type" = commit
 test "$sha" = "$COMMIT"
+# Draft releases are hidden without push access. Fail instead of interpreting
+# an incomplete listing as an absent draft. These calls perform no mutations.
+test "$(gh api "repos/$GH_REPO" --jq '.permissions.push')" = true
 gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$RELEASE_STATE_DIR/releases.json"
 python3 scripts/release_policy.py preflight
 

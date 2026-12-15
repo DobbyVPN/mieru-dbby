@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 image=mieru-dbby:smoke
+platform="${SMOKE_PLATFORM:-linux/amd64}"
 name=mieru-dbby-smoke
 client_name=mieru-dbby-client-smoke
 cleanup() {
@@ -12,10 +13,10 @@ cleanup() {
 trap cleanup EXIT
 
 test "$(docker image inspect "$image" --format '{{.Config.User}}')" = '65532:65532'
-test "$(docker run --rm "$image" version)" = \
+test "$(docker run --platform "$platform" --rm "$image" version)" = \
   "mieru-dbby $VERSION (commit $COMMIT, built $DATE)"
 chmod a+r examples/server.json
-docker run -d --name "$name" --network none --read-only \
+docker run --platform "$platform" -d --name "$name" --network none --read-only \
   --cap-drop ALL --security-opt no-new-privileges \
   --mount "type=bind,src=$PWD/examples/server.json,dst=/etc/mieru-dbby/server.json,readonly" \
   "$image"
@@ -42,7 +43,7 @@ sudo nsenter --target "$pid" --net \
 # Run the packaged client in the server network namespace. The host Python
 # destination checks a nonempty challenge and returns its digest through SOCKS.
 chmod a+r examples/client.json
-docker run -d --name "$client_name" --network "container:$name" --read-only \
+docker run --platform "$platform" -d --name "$client_name" --network "container:$name" --read-only \
   --cap-drop ALL --security-opt no-new-privileges \
   --mount "type=bind,src=$PWD/examples/client.json,dst=/etc/mieru-dbby/client.json,readonly" \
   "$image" client -config /etc/mieru-dbby/client.json
