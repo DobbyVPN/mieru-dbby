@@ -891,7 +891,7 @@ The following repository counts describe the current implementation rather than 
 
 | Metric | Count |
 |---|---:|
-| Tracked files | 88 |
+| Tracked files | 89 |
 | Production Go files | 26 |
 | Go test files | 37 |
 | Go source lines (excluding tests and vendor) | 7712 |
