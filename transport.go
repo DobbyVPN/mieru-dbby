@@ -170,20 +170,20 @@ func packetDial(ctx context.Context, t Transport, n, a string) (net.PacketConn, 
 
 // resources accounts payload ownership before allocating retained buffers.
 type resources struct {
-	budgetMu     sync.Mutex
-	budgetChange chan struct{}
-	speculative  int64
-	all          sync.Map
-	bytes        atomic.Int64
-	sessions     atomic.Int64
-	maxBytes     int64
-	maxSessions  int
-	nonces       mc.PacketNonces
-	tcp, udp     *replay.Cache
-	wg           sync.WaitGroup
-	safeFailures atomic.Uint64
-	authFailures atomic.Uint64
-	replays      atomic.Uint64
+	budgetMu                      sync.Mutex
+	budgetChange                  chan struct{}
+	speculativeIn, speculativeOut int64
+	all                           sync.Map
+	bytes                         atomic.Int64
+	sessions                      atomic.Int64
+	maxBytes                      int64
+	maxSessions                   int
+	nonces                        mc.PacketNonces
+	tcp, udp                      *replay.Cache
+	wg                            sync.WaitGroup
+	safeFailures                  atomic.Uint64
+	authFailures                  atomic.Uint64
+	replays                       atomic.Uint64
 }
 
 func newResources(l Limits, server bool) *resources {
@@ -201,25 +201,30 @@ func newResources(l Limits, server bool) *resources {
 	return &resources{budgetChange: make(chan struct{}), maxBytes: budget, maxSessions: maxS, tcp: replay.New(cap), udp: replay.New(cap)}
 }
 
-// Speculative ownership (UDP sends and future receives) shares at most half
-// the aggregate budget. The remaining half lets contiguous input make progress.
-func (r *resources) reserve(n int) bool            { return r.reservePayload(n, false) }
-func (r *resources) reserveSpeculative(n int) bool { return r.reservePayload(n, true) }
-func (r *resources) reservePayload(n int, speculative bool) bool {
+// Each speculative direction has an independent quarter of the aggregate
+// budget. Together they leave half available for contiguous input.
+func (r *resources) reserve(n int) bool { return r.reservePayload(n, nil) }
+func (r *resources) reserveFuture(n int) bool {
+	return r.reservePayload(n, &r.speculativeIn)
+}
+func (r *resources) reserveOutgoing(n int) bool {
+	return r.reservePayload(n, &r.speculativeOut)
+}
+func (r *resources) reservePayload(n int, pool *int64) bool {
 	r.budgetMu.Lock()
 	defer r.budgetMu.Unlock()
-	if n < 0 || r.bytes.Load()+int64(n) > r.maxBytes || speculative && r.speculative+int64(n) > r.maxBytes/2 {
+	if n < 0 || r.bytes.Load()+int64(n) > r.maxBytes || pool != nil && *pool+int64(n) > r.maxBytes/4 {
 		return false
 	}
 	r.bytes.Add(int64(n))
-	if speculative {
-		r.speculative += int64(n)
+	if pool != nil {
+		*pool += int64(n)
 	}
 	return true
 }
-func (r *resources) releaseSpeculative(n int) {
+func (r *resources) releaseOutgoing(n int) {
 	r.budgetMu.Lock()
-	r.speculative -= int64(n)
+	r.speculativeOut -= int64(n)
 	r.budgetMu.Unlock()
 	r.release(n)
 }
@@ -230,7 +235,7 @@ func (r *resources) promote(n int) {
 		return
 	}
 	r.budgetMu.Lock()
-	r.speculative -= int64(n)
+	r.speculativeIn -= int64(n)
 	close(r.budgetChange)
 	r.budgetChange = make(chan struct{})
 	r.budgetMu.Unlock()

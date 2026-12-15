@@ -154,13 +154,7 @@ retry:
 		c.workers.Add(1)
 		c.mu.Unlock()
 		for _, old := range retired {
-			old.cancel()
-			if old.conn != nil {
-				old.conn.Close()
-			}
-			if old.pc != nil {
-				old.pc.Close()
-			}
+			old.stop()
 		}
 		c.mu.Lock()
 		c.pending -= len(retired)
@@ -636,29 +630,46 @@ func (c *Client) maintain() {
 		case <-c.life.Done():
 			return
 		case <-ticker.C:
-			c.mu.Lock()
-			var stop []*underlay
-			keep := c.underlays[:0]
-			for _, u := range c.underlays {
-				u.mu.Lock()
-				closed := u.closed
-				if !closed && len(u.sessions) == 0 && time.Since(u.last) >= interval {
-					if u.disabledAt.IsZero() {
-						u.disabledAt = time.Now()
-					} else if time.Since(u.disabledAt) >= interval {
-						stop = append(stop, u)
-					}
-				}
-				u.mu.Unlock()
-				if !closed {
-					keep = append(keep, u)
-				}
-			}
-			c.underlays = keep
-			c.mu.Unlock()
-			for _, u := range stop {
-				u.stop()
-			}
+			c.retireIdle(interval)
 		}
 	}
+}
+
+// retireIdle performs one maintenance pass. Detached sockets remain pending
+// until stop has finished, including a stop already active on another caller.
+func (c *Client) retireIdle(interval time.Duration) {
+	c.mu.Lock()
+	var retired []*underlay
+	keep := c.underlays[:0]
+	for _, u := range c.underlays {
+		u.mu.Lock()
+		retire := u.closed
+		if !retire && len(u.sessions) == 0 && time.Since(u.last) >= interval {
+			if u.disabledAt.IsZero() {
+				u.disabledAt = time.Now()
+			} else if time.Since(u.disabledAt) >= interval {
+				retire = true
+				u.closed = true
+			}
+		}
+		u.mu.Unlock()
+		if retire {
+			retired = append(retired, u)
+		} else {
+			keep = append(keep, u)
+		}
+	}
+	c.underlays = keep
+	c.pending += len(retired)
+	c.mu.Unlock()
+	for _, u := range retired {
+		u.stop()
+	}
+	c.mu.Lock()
+	c.pending -= len(retired)
+	if len(retired) > 0 {
+		close(c.changed)
+		c.changed = make(chan struct{})
+	}
+	c.mu.Unlock()
 }

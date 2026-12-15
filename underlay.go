@@ -125,6 +125,7 @@ type underlay struct {
 	sessions                 map[sessionID]*session
 	closedSessions           map[sessionID]struct{}
 	closedSessionOrder       []closedSession
+	stopOnce, closeOnce      sync.Once
 	closed                   bool
 	handshaking              bool
 	admission                chan struct{}
@@ -178,28 +179,32 @@ func (u *underlay) pruneClosedSessions(now time.Time) {
 	}
 }
 
+// All socket-close callers wait for the same underlying closure to finish.
+func (u *underlay) closeSocket() {
+	u.closeOnce.Do(func() {
+		if u.conn != nil {
+			u.conn.Close()
+		}
+		if u.pc != nil {
+			u.pc.Close()
+		}
+	})
+}
 func (u *underlay) stop() {
-	u.mu.Lock()
-	if u.closed {
+	u.stopOnce.Do(func() {
+		u.mu.Lock()
+		u.closed = true
+		ss := make([]*session, 0, len(u.sessions))
+		for _, s := range u.sessions {
+			ss = append(ss, s)
+		}
 		u.mu.Unlock()
-		return
-	}
-	u.closed = true
-	ss := make([]*session, 0, len(u.sessions))
-	for _, s := range u.sessions {
-		ss = append(ss, s)
-	}
-	u.mu.Unlock()
-	u.cancel()
-	if u.conn != nil {
-		u.conn.Close()
-	}
-	if u.pc != nil {
-		u.pc.Close()
-	}
-	for _, s := range ss {
-		s.abort(ErrClosed)
-	}
+		u.cancel()
+		u.closeSocket()
+		for _, s := range ss {
+			s.abort(ErrClosed)
+		}
+	})
 }
 func (u *underlay) send(s *session, m wire.Metadata, b []byte) error {
 	return u.sendFrame(s, m, b, false)
@@ -305,9 +310,6 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 			s.mu.Unlock()
 			return ErrClosed
 		}
-		if m.Type == 2 {
-			s.openSent = true
-		}
 		sentAt := s.clock()
 		if o := s.out[m.Seq]; o != nil && m.Type != 8 && m.Type != 9 {
 			o.last = sentAt
@@ -360,11 +362,6 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		}
 		m.Seq = seq.Seq
 	}
-	// Commit OPEN ownership before the atomic write. Interruption can now queue
-	// a CLOSE behind this frame even while the socket write is still in flight.
-	if m.Type == 2 {
-		s.openSent = true
-	}
 	s.mu.Unlock()
 
 	v, e := u.sendCipher.Encode(m, b, pre, post, u.pattern.Polarity)
@@ -387,7 +384,7 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 			n := min(len(v), a+x)
 			if e = wire.WriteFull(u.conn, v[:n]); e != nil {
 				u.cancel()
-				u.conn.Close()
+				u.closeSocket()
 				return e
 			}
 			v = v[n:]
@@ -411,7 +408,7 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 	e = wire.WriteFull(u.conn, v)
 	if e != nil {
 		u.cancel()
-		u.conn.Close()
+		u.closeSocket()
 	}
 	if e == nil {
 		s.controlSent(m.Type)
@@ -443,7 +440,7 @@ func (u *underlay) readTCP() {
 		// failure discard. Ordinary read timeouts start only after admission.
 		authCtx, cancelAuth := context.WithDeadline(u.ctx, deadline)
 		admissionCtx = authCtx
-		stop := lifecycle.AfterFunc(authCtx, func() { u.conn.Close() })
+		stop := lifecycle.AfterFunc(authCtx, func() { u.closeSocket() })
 		stopAuth = func() bool {
 			stopped := stop()
 			cancelAuth()

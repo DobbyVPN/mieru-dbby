@@ -352,3 +352,34 @@ func TestReadyCleanupPreservesTemporaryReplacement(t *testing.T) {
 		t.Fatal("owned readiness remains", err)
 	}
 }
+
+func TestReadyRejectsTemporaryReplacementBeforeLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows prevents replacing the open temporary file")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ready")
+	var replaced string
+	cleanup, err := writeReadyLink(path, []byte(`{"ready":true}`), func(tmp, dst string) error {
+		replaced = tmp
+		if err := os.Remove(tmp); err != nil {
+			return err
+		}
+		if err := os.WriteFile(tmp, []byte("unowned replacement"), 0600); err != nil {
+			return err
+		}
+		return os.Link(tmp, dst)
+	})
+	if err == nil || cleanup != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatal("claimed successful readiness publication from a replaced temporary path", err)
+	}
+	// Error cleanup must preserve both links to the unowned replacement.
+	for _, name := range []string{replaced, path} {
+		if data, err := os.ReadFile(name); err != nil || string(data) != "unowned replacement" {
+			t.Fatal("removed unowned replacement", name, string(data), err)
+		}
+	}
+}

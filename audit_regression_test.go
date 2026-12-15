@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +47,12 @@ func TestUDPFullSendBuffersAllowBidirectionalDelivery(t *testing.T) {
 			}
 		}
 	}
+	// The resulting real wire ACKs must release both outstanding send buffers.
+	oldA, oldB := len(pa.packets), len(pb.packets)
+	*nowA = nowA.Add(2 * time.Millisecond)
+	*nowB = nowB.Add(2 * time.Millisecond)
+	outputOK(t, a)
+	outputOK(t, b)
 	for i, s := range []*session{a, b} {
 		want := download
 		if i == 1 {
@@ -56,12 +64,6 @@ func TestUDPFullSendBuffersAllowBidirectionalDelivery(t *testing.T) {
 			t.Fatal("bidirectional delivery stalled/corrupted", i, err)
 		}
 	}
-	// The resulting real wire ACKs must release both outstanding send buffers.
-	oldA, oldB := len(pa.packets), len(pb.packets)
-	*nowA = nowA.Add(2 * time.Millisecond)
-	*nowB = nowB.Add(2 * time.Millisecond)
-	outputOK(t, a)
-	outputOK(t, b)
 	for _, p := range pa.packets[oldA:] {
 		if err := b.receive(p.segment); err != nil {
 			t.Fatal(err)
@@ -70,6 +72,13 @@ func TestUDPFullSendBuffersAllowBidirectionalDelivery(t *testing.T) {
 	for _, p := range pb.packets[oldB:] {
 		if err := a.receive(p.segment); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for _, packets := range [][]recordedPacket{pa.packets[oldA:], pb.packets[oldB:]} {
+		for _, p := range packets {
+			if p.segment.Meta.Window == 0 {
+				t.Fatal("send-buffer pressure suppressed the receive window")
+			}
 		}
 	}
 	if a.u.r.bytes.Load() != 0 || b.u.r.bytes.Load() != 0 {
@@ -130,8 +139,8 @@ func TestUDPAggregateReorderSaturationPreservesEveryGap(t *testing.T) {
 			body := bytes.Repeat([]byte{0x71}, 1024)
 			for _, s := range sessions {
 				if sendPressure {
-					// Accepted, valid outgoing UDP fragments compete with speculative input.
-					// A bounded queue wait is expected once aggregate send capacity fills.
+					// Fill the independent outgoing pool as well as future input.
+					// A bounded wait is expected once outgoing capacity fills.
 					s.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
 					for n := 0; n < 532; n++ {
 						if err := s.queue(6, 0, bytes.Repeat([]byte{0x73}, 1312)); err != nil {
@@ -149,7 +158,7 @@ func TestUDPAggregateReorderSaturationPreservesEveryGap(t *testing.T) {
 				}
 			}
 			// Exercise the default 128 MiB aggregate budget, not a scaled-down stand-in.
-			if r.bytes.Load() < (64<<20)-1412 {
+			if r.bytes.Load() < (32<<20)-1412 {
 				t.Fatal("probe did not saturate speculative capacity", r.bytes.Load())
 			}
 			for _, s := range sessions {
@@ -233,11 +242,19 @@ func TestInterruptDiscardsFinalizedAndClosingReceiveTail(t *testing.T) {
 			if s.u.r.bytes.Load() != 0 {
 				t.Fatal("canceled operation retained unread payload")
 			}
-			if s.u.r.sessions.Load() != 0 {
-				t.Fatal("canceled Dial retained session capacity")
+			wantErr := context.Canceled
+			if state == "closing" {
+				wantErr = ErrClosed
+				if s.closed || s.u.r.sessions.Load() != 1 {
+					t.Fatal("interruption took over graceful close")
+				}
 			}
-			if n, err := s.Read(make([]byte, 6)); n != 0 || !errors.Is(err, context.Canceled) {
+			if n, err := s.Read(make([]byte, 6)); n != 0 || !errors.Is(err, wantErr) {
 				t.Fatal("interrupted tail remained readable", n, err)
+			}
+			s.finalize(nil)
+			if s.u.r.sessions.Load() != 0 {
+				t.Fatal("finalization retained session capacity")
 			}
 		})
 	}
@@ -591,4 +608,367 @@ func TestCanceledDialReleasesFinalizedUnreadResponse(t *testing.T) {
 		t.Fatal("canceled Dial exhausted MaxSessions=1")
 	}
 	c.r.sessions.Add(-1)
+}
+
+func waitHandshakeRead(t *testing.T, p *proxyConn) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { _, err := p.Read(make([]byte, 1)); done <- err }()
+	hardeningWait(t, func() bool {
+		if p.readLock.TryLock() {
+			p.readLock.Unlock()
+			return false
+		}
+		return true
+	})
+	return done
+}
+
+func TestGracefulUDPCloseDrainsOpenDuringHandshakeInterrupt(t *testing.T) {
+	s, _, recorder := unitUDP(t)
+	s.opened, s.openSent, s.established = false, false, false
+	request, _ := socks.Request(1, Addr{Host: "192.0.2.1", Port: 80})
+	p := &proxyConn{session: s, ctx: context.Background(), pending: request, timeout: time.Second}
+	if n, err := p.Write([]byte("x")); err != nil || n != 1 {
+		t.Fatal("deferred CONNECT write", n, err)
+	}
+	read := waitHandshakeRead(t, p)
+	s.u.writeMu.Lock()
+	var once sync.Once
+	unblock := func() { once.Do(s.u.writeMu.Unlock) }
+	defer unblock()
+	output := make(chan error, 1)
+	go func() { _, err := s.output(); output <- err }()
+	hardeningWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.out) == 1 })
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-read:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("close did not wake handshake read")
+	}
+	s.mu.Lock()
+	closed, retained := s.closed, s.outBytes
+	s.mu.Unlock()
+	if closed || retained != 3*(len(request)+1) {
+		t.Fatal("handshake interrupt discarded accepted OPEN", closed, retained)
+	}
+	unblock()
+	if err := <-output; err != nil {
+		t.Fatal("draining OPEN", err)
+	}
+	if len(recorder.packets) != 1 || recorder.packets[0].segment.Meta.Type != 2 || !bytes.Equal(recorder.packets[0].segment.Body, append(request, 'x')) {
+		t.Fatal("accepted CONNECT data did not reach the wire", recorder.packets)
+	}
+	// An OPEN reply establishes the session; its cumulative ACK retires OPEN.
+	receiveOK(t, s, 3, 0, 0, 16, "")
+	receiveOK(t, s, 9, 0, 1, 16, "")
+	outputOK(t, s)
+	if countType(recorder, 4) != 1 || recorder.packets[1].segment.Meta.Seq != 1 {
+		t.Fatal("graceful drain did not emit one ordered CLOSE", recorder.packets)
+	}
+	receiveOK(t, s, 5, 0, 0, 16, "")
+	if s.u.r.bytes.Load() != 0 || s.u.r.sessions.Load() != 0 {
+		t.Fatal("completed graceful drain retained resources")
+	}
+}
+
+func TestGracefulTCPCloseOwnsTerminalDuringHandshakeInterrupt(t *testing.T) {
+	s, _, peer, _ := contendedTCP(t)
+	s.opened, s.openSent, s.established = false, false, false
+	request, _ := socks.Request(1, Addr{Host: "192.0.2.1", Port: 80})
+	p := &proxyConn{session: s, ctx: context.Background(), pending: request, timeout: time.Second}
+	written := make(chan error, 1)
+	go func() { _, err := p.Write(nil); written <- err }()
+	aead, _ := mc.New(s.key[:])
+	stream := wire.Stream{AEAD: aead}
+	peer.SetReadDeadline(time.Now().Add(time.Second))
+	if open, err := stream.Read(peer, nil); err != nil || open.Meta.Type != 2 || !bytes.Equal(open.Body, request) {
+		t.Fatal("initial OPEN", open, err)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	// Hold the write mutex so Close reserves its sequence before it can send.
+	// Once its sequence is reserved, a concurrent handshake read invokes interrupt.
+	s.u.writeMu.Lock()
+	var once sync.Once
+	unblock := func() { once.Do(s.u.writeMu.Unlock) }
+	defer unblock()
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	hardeningWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.closeRequest != nil })
+	read := make(chan error, 1)
+	go func() { _, err := p.Read(make([]byte, 1)); read <- err }()
+	if err := <-read; !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+	unblock()
+	terminal, err := stream.Read(peer, nil)
+	if err != nil || terminal.Meta.Type != 4 || terminal.Meta.Seq != 1 {
+		t.Fatal("terminal frame", terminal, err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	peer.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if extra, err := stream.Read(peer, nil); err == nil {
+		t.Fatal("additional terminal frame", extra)
+	} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("unexpected framing failure", err)
+	}
+}
+
+func TestUDPAggregateFuturePoolCannotStarveHealthyWriter(t *testing.T) {
+	first, _, _ := unitUDP(t)
+	u, r := first.u, first.u.r
+	r.maxSessions = 33
+	sessions := []*session{first}
+	for id := uint32(2); id <= 33; id++ {
+		s := newSession(u, id, first.peer, first.key, first.user)
+		if !r.admit() {
+			t.Fatal("session admission")
+		}
+		r.track(s)
+		u.sessions[u.sid(id, s.peer)] = s
+		sessions = append(sessions, s)
+	}
+	t.Cleanup(func() {
+		for _, s := range sessions[1:] {
+			s.finalize(nil)
+			s.discard()
+		}
+	})
+	// Fill receive gaps round-robin across 32 sessions. Attempt each session's
+	// full future capacity so this also saturates the former shared pool.
+	body := bytes.Repeat([]byte{0x71}, 1024)
+	for seq := uint32(1); seq <= uint32(u.recvLimit/2/len(body)); seq++ {
+		for _, s := range sessions[:32] {
+			if err := s.receive(wire.Segment{Meta: wire.Metadata{Type: 7, ID: s.id, Seq: seq}, Body: body}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, s := range sessions[:32] {
+		if s.futureBytes == 0 {
+			t.Fatal("future-input fixture not retained", s.id)
+		}
+	}
+	if r.bytes.Load() < 32<<20 {
+		t.Fatal("aggregate future-input fixture", r.bytes.Load())
+	}
+	healthy := sessions[32]
+	// An extra future fragment cannot be admitted, even on an empty session.
+	receiveOK(t, healthy, 7, 1, 0, 16, "f")
+	if healthy.futureBytes != 0 {
+		t.Fatal("future-input pool was not saturated")
+	}
+	healthy.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := healthy.Write([]byte("x")); n != 1 || err != nil {
+		t.Fatal("unrelated receive gaps starved outgoing write", n, err)
+	}
+	outputOK(t, healthy)
+}
+
+func TestUDPFullReceiveBufferAllowsOutgoingWrite(t *testing.T) {
+	s, _, recorder := unitUDP(t)
+	s.u.recvLimit = 32768
+	for seq := uint32(0); seq < 32; seq++ {
+		receiveOK(t, s, 7, seq, 0, 16, strings.Repeat("r", 1024))
+	}
+	s.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := s.Write([]byte("x")); n != 1 || err != nil {
+		t.Fatal("full receive buffer blocked outgoing write", n, err)
+	}
+	outputOK(t, s)
+	if countType(recorder, 6) != 1 || string(recorder.packets[0].segment.Body) != "x" {
+		t.Fatal("outgoing data missing")
+	}
+}
+
+func TestUDPAggregateOutgoingPoolCannotStarveFutureReceive(t *testing.T) {
+	s, _, _ := unitUDP(t)
+	r, u := s.u.r, s.u
+	r.maxSessions = 33
+	var senders []*session
+	for id := uint32(2); id <= 33; id++ {
+		sender := newSession(u, id, s.peer, s.key, s.user)
+		if !r.admit() {
+			t.Fatal("session admission")
+		}
+		r.track(sender)
+		u.sessions[u.sid(id, sender.peer)] = sender
+		senders = append(senders, sender)
+	}
+	t.Cleanup(func() {
+		for _, sender := range senders {
+			sender.finalize(nil)
+		}
+	})
+	// Each sender queues valid payload up to its per-session budget. Across 32
+	// senders this saturates either the split pool or the former shared pool.
+	body := bytes.Repeat([]byte("s"), 1312)
+	for _, sender := range senders {
+		sender.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		for n := 0; n < 1024; n++ {
+			if err := sender.queue(6, 0, body); err != nil {
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+	}
+	if r.bytes.Load() < (32<<20)-int64(3*len(body)) {
+		t.Fatal("outgoing fixture did not saturate aggregate pool", r.bytes.Load())
+	}
+	// Consume the final sub-fragment remainder, leaving less than one charged
+	// byte free in the send pool. Reordering "future" then needs its own pool.
+	tail := senders[len(senders)-1]
+	tail.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+	for n := 0; n < len(body); n++ {
+		if err := tail.queue(6, 0, []byte("x")); err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	receiveOK(t, s, 7, 1, 0, 16, "future")
+	if s.futureBytes != len("future") {
+		t.Fatal("unrelated sends starved receive reordering")
+	}
+	receiveOK(t, s, 7, 0, 0, 16, "gap")
+	s.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	got := make([]byte, len("gapfuture"))
+	if _, err := io.ReadFull(s, got); err != nil || string(got) != "gapfuture" {
+		t.Fatal("reordered input could not complete under send pressure", string(got), err)
+	}
+}
+
+type rejectFirstPacket struct {
+	*packetRecorder
+	attempts int
+}
+
+func (p *rejectFirstPacket) WriteTo(b []byte, addr net.Addr) (int, error) {
+	p.attempts++
+	if p.attempts == 1 {
+		return 0, errors.New("test: initial OPEN rejected")
+	}
+	return p.packetRecorder.WriteTo(b, addr)
+}
+
+func TestFailedInitialUDPOpenCannotEmitClose(t *testing.T) {
+	s, _, recorder := unitUDP(t)
+	s.opened, s.openSent, s.established = false, false, false
+	pc := &rejectFirstPacket{packetRecorder: recorder}
+	s.u.pc = pc
+	if n, err := s.Write([]byte("request")); n != 7 || err != nil {
+		t.Fatal(n, err)
+	}
+	s.u.r.wg.Add(1)
+	go s.run() // Exercise scheduler error handling and abort, not just sendFrame.
+	select {
+	case <-s.done:
+	case <-time.After(time.Second):
+		t.Fatal("failed OPEN did not terminate session")
+	}
+	s.u.r.wg.Wait()
+	if pc.attempts != 1 || countType(recorder, 2) != 0 || countType(recorder, 4) != 0 {
+		t.Fatal("failed OPEN emitted terminal traffic", pc.attempts, recorder.packets)
+	}
+}
+
+// Only the first socket Close blocks. A second call would return immediately,
+// so the underlay itself must serialize callers until the first has completed.
+type overlappingCloseConn struct {
+	net.Conn
+	entered, release chan struct{}
+	calls            atomic.Int32
+}
+
+func (c *overlappingCloseConn) Close() error {
+	if c.calls.Add(1) == 1 {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Conn.Close()
+}
+
+func TestMaxUnderlaysWaitsForMaintenanceAndConcurrentClose(t *testing.T) {
+	for _, mode := range []string{"idle-maintenance", "closed-maintenance", "concurrent-close"} {
+		for _, udp := range []bool{false, true} {
+			t.Run(mode+"/"+itoa(boolInt(udp)), func(t *testing.T) {
+				dialed := make(chan struct{}, 1)
+				c, err := NewClient(ClientConfig{Username: "alice", Password: "test-only", Servers: []Endpoint{{Host: "192.0.2.1", Ports: []PortSpec{{Port: 8964, Network: "tcp"}}}}, Limits: Limits{MaxUnderlays: 1}, Transport: Transport{Dialer: func(context.Context, string, string) (net.Conn, error) {
+					dialed <- struct{}{}
+					return nil, errors.New("test dial")
+				}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, b := net.Pipe()
+				defer b.Close()
+				socket := &overlappingCloseConn{Conn: a, entered: make(chan struct{}), release: make(chan struct{})}
+				var once sync.Once
+				unblock := func() { once.Do(func() { close(socket.release) }) }
+				defer func() { unblock(); c.Close() }()
+				u := makeUnderlay(context.Background(), c.r, trafficpattern.Pattern{}, 1400, 4<<20, false)
+				if udp {
+					u.udp, u.pc = true, &connectedPacket{socket}
+				} else {
+					u.conn = socket
+				}
+				c.underlays = []*underlay{u}
+				stopped := make(chan struct{})
+				maintenance := make(chan struct{})
+				if mode == "idle-maintenance" {
+					u.last, u.disabledAt = time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)
+					go func() { c.retireIdle(time.Minute); close(maintenance); close(stopped) }()
+				} else {
+					go func() { u.stop(); close(stopped) }()
+				}
+				<-socket.entered
+				if mode == "closed-maintenance" {
+					go func() { c.retireIdle(time.Minute); close(maintenance) }()
+				}
+				if mode != "concurrent-close" {
+					hardeningWait(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.underlays) == 0 })
+				}
+				done := make(chan error, 1)
+				go func() { _, err := c.newSession(context.Background()); done <- err }()
+				select {
+				case <-dialed:
+					t.Fatal("replacement exceeded MaxUnderlays while socket Close was active")
+				case <-time.After(50 * time.Millisecond):
+				}
+				unblock()
+				<-stopped
+				if mode != "concurrent-close" {
+					<-maintenance
+				}
+				select {
+				case err := <-done:
+					if err == nil {
+						t.Fatal("unexpected dial success")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("admission did not resume after socket closure")
+				}
+				select {
+				case <-dialed:
+				default:
+					t.Fatal("replacement never dialed after socket closure")
+				}
+				if socket.calls.Load() != 1 {
+					t.Fatal("underlying Close called concurrently", socket.calls.Load())
+				}
+			})
+		}
+	}
 }

@@ -42,6 +42,7 @@ type session struct {
 	done                                          chan struct{}
 	closed, closing, opened, established, seenLow bool
 	discarding                                    bool
+	interrupted                                   bool
 	err                                           error
 	send, recv                                    uint32
 	incoming                                      [][]byte
@@ -278,12 +279,12 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 			return os.ErrDeadlineExceeded
 		}
 		charge := 3 * len(b)
-		if s.u.udp && (charge > s.u.recvLimit || int64(charge) > s.u.r.maxBytes/2) {
+		if s.u.udp && (charge > s.u.recvLimit || int64(charge) > s.u.r.maxBytes/4) {
 			s.mu.Unlock()
 			return ErrCapacity
 		}
 		budget := s.u.r.payloadChanged()
-		if !s.u.udp || len(s.pending) < 1024 && s.outBytes+charge <= s.u.recvLimit && s.u.r.reserveSpeculative(charge) {
+		if !s.u.udp || len(s.pending) < 1024 && s.outBytes+charge <= s.u.recvLimit && s.u.r.reserveOutgoing(charge) {
 			if !s.u.udp {
 				s.mu.Unlock()
 				return s.u.sendNew(s, wire.Metadata{Type: typ, ID: s.id, Fragment: fragment}, b)
@@ -292,7 +293,7 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 			m.Fragment = fragment
 			if e != nil {
 				if s.u.udp {
-					s.u.r.releaseSpeculative(charge)
+					s.u.r.releaseOutgoing(charge)
 				}
 				s.mu.Unlock()
 				return e
@@ -324,7 +325,7 @@ func (s *session) finalize(e error) {
 	s.closed = true
 	s.err = e
 	s.cancel()
-	s.u.r.releaseSpeculative(s.outBytes)
+	s.u.r.releaseOutgoing(s.outBytes)
 	s.outBytes = 0
 	s.pending = nil
 	s.out = nil
@@ -397,12 +398,15 @@ func (s *session) writeError() error {
 func (s *session) interrupt(err error) {
 	s.mu.Lock()
 	s.discardLocked()
-	if s.closed {
-		s.err = err
+	if s.closed || s.closing {
+		if s.closed {
+			s.err = err
+		}
 		s.mu.Unlock()
 		return
 	}
 	s.closing = true
+	s.interrupted = true
 	s.cancel()
 	var m wire.Metadata
 	notify := !s.closeAttempted && (s.u.server != nil || s.openSent) && s.u.ctx.Err() == nil
@@ -414,16 +418,22 @@ func (s *session) interrupt(err error) {
 	}
 	s.signal()
 	s.mu.Unlock()
-	if notify {
-		// stop publishes closed under this lock before shutdown waits on wg.
-		s.u.mu.Lock()
-		notify = !s.u.closed && s.u.ctx.Err() == nil
-		if notify {
-			s.u.r.wg.Add(1)
-		}
-		s.u.mu.Unlock()
-	}
 	s.finalize(err)
+	if notify {
+		s.notifyClose(m)
+	}
+}
+
+// notifyClose owns a bounded worker, including when an interrupted OPEN finishes
+// after local finalization. The frame lock keeps its CLOSE behind that OPEN.
+func (s *session) notifyClose(m wire.Metadata) {
+	// stop publishes closed under this lock before shutdown waits on wg.
+	s.u.mu.Lock()
+	notify := !s.u.closed && s.u.ctx.Err() == nil
+	if notify {
+		s.u.r.wg.Add(1)
+	}
+	s.u.mu.Unlock()
 	if notify {
 		go func() {
 			defer s.u.r.wg.Done()
@@ -742,7 +752,7 @@ func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
 	}
 	reserved := false
 	if future {
-		reserved = s.u.r.reserveSpeculative(len(seg.Body))
+		reserved = s.u.r.reserveFuture(len(seg.Body))
 	} else {
 		reserved = s.u.r.reserve(len(seg.Body))
 	}
@@ -812,7 +822,7 @@ func (s *session) acknowledge(bound uint32, standalone bool) {
 			delete(s.out, k)
 			charge := 3 * len(o.b)
 			s.outBytes -= charge
-			s.u.r.releaseSpeculative(charge)
+			s.u.r.releaseOutgoing(charge)
 			if s.slow {
 				s.cwnd = min(4096, s.cwnd+1)
 			} else {
@@ -1068,11 +1078,22 @@ func (s *session) controlSent(typ byte) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var m wire.Metadata
+	notify := false
 	if typ == 2 {
 		s.openSent = true
+		if s.interrupted && !s.closeAttempted && s.u.ctx.Err() == nil {
+			var err error
+			m, err = s.next(4)
+			notify = err == nil
+			s.closeAttempted = true
+		}
 	} else {
 		s.closeSent = true
+	}
+	s.mu.Unlock()
+	if notify {
+		s.notifyClose(m)
 	}
 }
 

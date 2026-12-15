@@ -229,6 +229,10 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (runErr erro
 // A same-directory hard link publishes a complete inode with atomic no-replace
 // semantics. Keep the temporary link until cleanup to preserve inode identity.
 func writeReady(path string, data []byte) (func(), error) {
+	return writeReadyLink(path, data, os.Link)
+}
+
+func writeReadyLink(path string, data []byte, link func(string, string) error) (func(), error) {
 	tmp, e := os.CreateTemp(filepath.Dir(path), ".mieru-ready-*")
 	if e != nil {
 		return nil, e
@@ -259,8 +263,15 @@ func writeReady(path string, data []byte) (func(), error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = os.Link(tmp.Name(), path); e != nil {
+	if e = link(tmp.Name(), path); e != nil {
 		return nil, e
+	}
+	dst, e := os.Lstat(path)
+	if e != nil {
+		return nil, e
+	}
+	if !os.SameFile(owned, dst) {
+		return nil, errors.New("readiness publication changed file identity")
 	}
 	published = true
 	var once sync.Once
