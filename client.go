@@ -146,23 +146,31 @@ retry:
 	}
 	c.underlays = keep
 	if len(retired) > 0 {
-		// Socket hooks may call back into the client. Close detached sockets
-		// outside mu, then retry selection against the current underlay set.
+		// Retire detached sockets under client ownership outside mu. The
+		// initiating admission can cancel without releasing their capacity.
 		c.r.sessions.Add(-1)
 		// Detached sockets still occupy underlay capacity until Close completes.
 		c.pending += len(retired)
 		c.workers.Add(1)
+		ch := c.changed
+		go func() {
+			defer c.workers.Done()
+			for _, old := range retired {
+				old.stop()
+			}
+			c.mu.Lock()
+			c.pending -= len(retired)
+			close(c.changed)
+			c.changed = make(chan struct{})
+			c.mu.Unlock()
+		}()
 		c.mu.Unlock()
-		for _, old := range retired {
-			old.stop()
+		select {
+		case <-ch:
+			goto retry
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		c.mu.Lock()
-		c.pending -= len(retired)
-		close(c.changed)
-		c.changed = make(chan struct{})
-		c.workers.Done()
-		c.mu.Unlock()
-		goto retry
 	}
 	n, e := trafficpattern.Uniform(len(usable)*f + 1)
 	if e != nil {
@@ -198,16 +206,23 @@ retry:
 		c.mu.Unlock()
 		u, e = c.connect(ctx)
 		c.mu.Lock()
-		c.pending--
-		close(c.changed)
-		c.changed = make(chan struct{})
-		c.workers.Done()
-		if e != nil || c.closed || c.draining {
+		rejected := e != nil || c.closed || c.draining
+		if rejected {
 			c.r.sessions.Add(-1)
 			c.mu.Unlock()
 			if u != nil {
 				u.stop()
 			}
+			c.mu.Lock()
+		}
+		// A rejected socket was never published for Close to stop. Retain its
+		// pending slot and worker until its socket cleanup has fully completed.
+		c.pending--
+		close(c.changed)
+		c.changed = make(chan struct{})
+		c.workers.Done()
+		if rejected {
+			c.mu.Unlock()
 			if e != nil {
 				return nil, e
 			}

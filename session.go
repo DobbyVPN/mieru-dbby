@@ -43,6 +43,7 @@ type session struct {
 	closed, closing, opened, established, seenLow bool
 	discarding                                    bool
 	interrupted                                   bool
+	aborting                                      bool
 	err                                           error
 	send, recv                                    uint32
 	incoming                                      [][]byte
@@ -62,6 +63,7 @@ type session struct {
 	clock                                         func() time.Time
 	closeRequest                                  *outgoing
 	closeSent, closeAttempted, openSent           bool
+	openInFlight                                  bool
 	drainProgress                                 time.Time
 	remoteClose                                   bool
 	remoteCompleting                              bool
@@ -445,6 +447,18 @@ func (s *session) notifyClose(m wire.Metadata) {
 // abort sends at most one close, using the sequence already reserved by Close.
 // Underlay teardown cancels the context first, so it never writes a dead stream.
 func (s *session) abort(e error) {
+	// Claim terminal ownership before waiting for an active scheduling round or
+	// the shared frame writer. Interruption and graceful Close must see it even
+	// while the terminal frame is still waiting to be written.
+	s.mu.Lock()
+	if s.closed || s.aborting || s.interrupted {
+		s.mu.Unlock()
+		return
+	}
+	s.aborting, s.closing = true, true
+	s.cancel()
+	s.signal()
+	s.mu.Unlock()
 	s.outputMu.Lock()
 	defer s.outputMu.Unlock()
 	s.mu.Lock()
@@ -465,6 +479,7 @@ func (s *session) abort(e error) {
 		}
 		if send {
 			m = s.closeRequest.m
+			s.closeAttempted = true
 		}
 	}
 	s.mu.Unlock()
@@ -494,7 +509,7 @@ func (s *session) Close() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.aborting {
 		s.mu.Unlock()
 		return nil
 	}
@@ -502,7 +517,9 @@ func (s *session) Close() error {
 	if e == nil {
 		s.closeRequest = &outgoing{m: m}
 	}
-	unopened := s.u.server == nil && !s.openSent && (!s.u.udp || len(s.pending) == 0 && len(s.out) == 0)
+	// A peer may acknowledge OPEN and retire it from out before WriteTo returns.
+	// Retain the graceful terminal request until that in-flight send resolves.
+	unopened := s.u.server == nil && !s.openSent && !s.openInFlight && (!s.u.udp || len(s.pending) == 0 && len(s.out) == 0)
 	s.signal()
 	s.mu.Unlock()
 	if e != nil || unopened {
@@ -511,8 +528,13 @@ func (s *session) Close() error {
 	}
 	if !s.u.udp {
 		s.outputMu.Lock()
-		e = s.u.send(s, m, nil)
-		s.finalize(e)
+		s.mu.Lock()
+		send := !s.closed && !s.aborting
+		s.mu.Unlock()
+		if send {
+			e = s.u.send(s, m, nil)
+			s.finalize(e)
+		}
 		s.outputMu.Unlock()
 	}
 	return nil
@@ -917,7 +939,7 @@ func (s *session) output() (time.Time, error) {
 	s.mu.Lock()
 	now := s.clock()
 	next := s.lastRecv.Add(60 * time.Second)
-	if s.closed || s.remoteCompleting {
+	if s.closed || s.aborting || s.remoteCompleting {
 		s.mu.Unlock()
 		return next, nil
 	}
@@ -1081,6 +1103,7 @@ func (s *session) controlSent(typ byte) {
 	var m wire.Metadata
 	notify := false
 	if typ == 2 {
+		s.openInFlight = false
 		s.openSent = true
 		if s.interrupted && !s.closeAttempted && s.u.ctx.Err() == nil {
 			var err error

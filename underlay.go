@@ -319,6 +319,9 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		if m.Type == 4 {
 			s.closeSent = true
 		}
+		if m.Type == 2 {
+			s.openInFlight = true
+		}
 		s.mu.Unlock()
 		nbytes, e := u.pc.WriteTo(v, s.peer)
 		u.sentBytes.Add(uint64(nbytes))
@@ -327,6 +330,10 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		}
 		if e == nil {
 			s.controlSent(m.Type)
+		} else if m.Type == 2 {
+			s.mu.Lock()
+			s.openInFlight = false
+			s.mu.Unlock()
 		}
 		return e
 	}
