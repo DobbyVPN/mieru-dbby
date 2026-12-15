@@ -157,7 +157,10 @@ func TestRemovedUserUsageLivesUntilSessionRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	v := s.admitUsage(user)
+	_, v, admissionErr := s.admitUser(user)
+	if admissionErr != nil {
+		t.Fatal(admissionErr)
+	}
 	if v == nil {
 		t.Fatal("admission failed")
 	}

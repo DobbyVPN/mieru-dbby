@@ -40,6 +40,9 @@ func Generate(t *model.TrafficPattern) (Pattern, error) {
 	return generate(t, host)
 }
 func generate(t *model.TrafficPattern, host string) (Pattern, error) {
+	if err := model.ValidatePattern(t); err != nil {
+		return Pattern{}, err
+	}
 	if t == nil {
 		t = &model.TrafficPattern{}
 	}
@@ -50,12 +53,6 @@ func generate(t *model.TrafficPattern, host string) (Pattern, error) {
 	}
 	f := func(n int, s string) int { return FI(n, fmt.Sprintf("%d:%s", p.Seed, s)) }
 	unlock := t.UnlockAll != nil && *t.UnlockAll
-	check := func(v *int, a, b int, name string) error {
-		if v != nil && (*v < a || *v > b) {
-			return model.Invalid("trafficPattern."+name, "out of range")
-		}
-		return nil
-	}
 	p.NonceType = f(2, "nonce.type") + 1
 	p.AllUDP = f(2, "nonce.applyToAllUDPPacket") == 1
 	p.NonceMin = f(7, "nonce.minLen") + 6
@@ -75,9 +72,6 @@ func generate(t *model.TrafficPattern, host string) (Pattern, error) {
 		p.Rotation = byte((k - 15) * 16)
 	}
 	if v := t.TCPFragment; v != nil {
-		if e := check(v.MaxSleepMs, 0, 100, "tcpFragment.maxSleepMs"); e != nil {
-			return p, e
-		}
 		if v.Enable != nil {
 			p.Fragment = *v.Enable
 		}
@@ -86,18 +80,6 @@ func generate(t *model.TrafficPattern, host string) (Pattern, error) {
 		}
 	}
 	if v := t.Nonce; v != nil {
-		for _, x := range []struct {
-			p    *int
-			a, b int
-			n    string
-		}{{v.Type, 0, 3, "nonce.type"}, {v.MinLen, 0, 12, "nonce.minLen"}, {v.MaxLen, 0, 12, "nonce.maxLen"}} {
-			if e := check(x.p, x.a, x.b, x.n); e != nil {
-				return p, e
-			}
-		}
-		if v.MinLen != nil && v.MaxLen != nil && *v.MinLen > *v.MaxLen {
-			return p, model.Invalid("nonce.minLen", "exceeds explicit maximum")
-		}
 		if v.Type != nil {
 			p.NonceType = *v.Type
 		}
@@ -107,14 +89,8 @@ func generate(t *model.TrafficPattern, host string) (Pattern, error) {
 		if v.MinLen != nil {
 			p.NonceMin = *v.MinLen
 		}
-		if len(v.CustomHexStrings) > 1024 {
-			return p, model.Invalid("nonce.customHexStrings", "too many prefixes")
-		}
 		for _, s := range v.CustomHexStrings {
-			b, e := hex.DecodeString(s)
-			if e != nil || len(b) > 12 {
-				return p, model.Invalid("nonce.customHexStrings", "invalid hex prefix")
-			}
+			b, _ := hex.DecodeString(s) // validated before generation
 			p.Prefixes = append(p.Prefixes, b)
 		}
 	}
@@ -123,12 +99,6 @@ func generate(t *model.TrafficPattern, host string) (Pattern, error) {
 		p.NonceMax = *t.Nonce.MaxLen
 	}
 	if v := t.Padding; v != nil {
-		if e := check(v.MaxMiddlePaddingLen, 0, 255, "padding.maxMiddlePaddingLen"); e != nil {
-			return p, e
-		}
-		if e := check(v.MaxEndPaddingLen, 0, 255, "padding.maxEndPaddingLen"); e != nil {
-			return p, e
-		}
 		if v.MaxMiddlePaddingLen != nil {
 			p.Middle = *v.MaxMiddlePaddingLen
 		}
@@ -137,13 +107,7 @@ func generate(t *model.TrafficPattern, host string) (Pattern, error) {
 		}
 	}
 	if v := t.LowEntropy; v != nil {
-		if e := check(v.Mode, 0, 4, "lowEntropy.mode"); e != nil {
-			return p, e
-		}
 		if v.MaskRotation != nil {
-			if *v.MaskRotation < 0 || *v.MaskRotation > 240 || !codec.ValidRotation(byte(*v.MaskRotation)) {
-				return p, model.Invalid("lowEntropy.maskRotation", "invalid rotation")
-			}
 			p.Rotation = byte(*v.MaskRotation)
 		}
 		if v.Mode != nil {

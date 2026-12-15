@@ -249,6 +249,11 @@ func keys(s string) ([]string, error) {
 	}
 	return p, nil
 }
+
+// Distinct definition kinds prevent reopening sealed inline tables and arrays.
+type inlineTable map[string]any
+type tableArray []any
+
 func value(s string) (any, error) {
 	s = strings.TrimSpace(s)
 	if len(s) == 0 {
@@ -299,13 +304,16 @@ func value(s string) (any, error) {
 		}
 		for _, x := range p {
 			if x == "" {
-				continue
+				if len(p) == 1 {
+					continue
+				}
+				return nil, errors.New("empty inline table entry")
 			}
-			if e = assignment(m, x); e != nil {
+			if e = assignment(m, x, nil); e != nil {
 				return nil, e
 			}
 		}
-		return m, nil
+		return inlineTable(m), nil
 	}
 	if strings.ContainsAny(s, "._:eE") {
 		return nil, errors.New("unsupported TOML numeric or date value")
@@ -326,7 +334,7 @@ func descend(root map[string]any, p []string) (map[string]any, error) {
 			m = n
 			continue
 		}
-		if a, ok := x.([]any); ok {
+		if a, ok := x.(tableArray); ok {
 			if len(a) == 0 {
 				return nil, errors.New("empty array table")
 			}
@@ -340,7 +348,7 @@ func descend(root map[string]any, p []string) (map[string]any, error) {
 	}
 	return m, nil
 }
-func assignment(m map[string]any, s string) error {
+func assignment(m map[string]any, s string, definitions map[string]bool) error {
 	p, e := splitOutside(s, '=')
 	if e != nil || len(p) != 2 {
 		return errors.New("invalid TOML assignment")
@@ -349,9 +357,14 @@ func assignment(m map[string]any, s string) error {
 	if e != nil {
 		return e
 	}
-	m, e = descend(m, ks[:len(ks)-1])
-	if e != nil {
-		return e
+	for _, key := range ks[:len(ks)-1] {
+		if definitions != nil {
+			definitions[fmt.Sprintf("%p/%s", m, key)] = true
+		}
+		m, e = descend(m, []string{key})
+		if e != nil {
+			return e
+		}
 	}
 	k := ks[len(ks)-1]
 	if _, ok := m[k]; ok {
@@ -424,9 +437,9 @@ func TOML(b []byte) (any, error) {
 			if array {
 				x, ok := parent[k]
 				if !ok {
-					x = []any{}
+					x = tableArray{}
 				}
-				a, ok := x.([]any)
+				a, ok := x.(tableArray)
 				if !ok {
 					return nil, errors.New("conflicting TOML array table")
 				}
@@ -445,12 +458,33 @@ func TOML(b []byte) (any, error) {
 			}
 			continue
 		}
-		if e := assignment(cur, s); e != nil {
+		if e := assignment(cur, s, tables); e != nil {
 			return nil, fmt.Errorf("TOML line %d: %w", line, e)
 		}
 	}
 	if e := scan.Err(); e != nil {
 		return nil, e
 	}
-	return root, nil
+	return unseal(root), nil
+}
+
+// Return ordinary JSON-shaped values only after definition checks finish.
+func unseal(v any) any {
+	switch x := v.(type) {
+	case inlineTable:
+		return unseal(map[string]any(x))
+	case map[string]any:
+		for k, v := range x {
+			x[k] = unseal(v)
+		}
+		return x
+	case tableArray:
+		return unseal([]any(x))
+	case []any:
+		for i, v := range x {
+			x[i] = unseal(v)
+		}
+		return x
+	}
+	return v
 }

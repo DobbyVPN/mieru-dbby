@@ -62,7 +62,6 @@ type session struct {
 	remoteClose                                   bool
 	remoteCompleting                              bool
 	closeTarget                                   uint32
-	closeStatus                                   byte
 	graceDeadline                                 time.Time
 	rd, wd                                        time.Time
 	handshakeDeadline                             time.Time
@@ -213,6 +212,7 @@ func (s *session) Write(b []byte) (int, error) {
 	first := !s.opened
 	s.mu.Unlock()
 	sent := 0
+	defer func() { s.countWrite(sent) }()
 	if first && s.u.server == nil {
 		n := 0
 		if s.u.pattern.Mode == 0 && len(b) <= 1024 {
@@ -226,7 +226,6 @@ func (s *session) Write(b []byte) (int, error) {
 		s.mu.Unlock()
 		sent = n
 		if sent == len(b) {
-			s.countWrite(sent)
 			return sent, nil
 		}
 	}
@@ -252,7 +251,6 @@ func (s *session) Write(b []byte) (int, error) {
 			sent += n
 		}
 	}
-	s.countWrite(sent)
 	return sent, nil
 }
 func (s *session) countWrite(n int) {
@@ -277,6 +275,10 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 			return os.ErrDeadlineExceeded
 		}
 		charge := 3 * len(b)
+		if s.u.udp && (charge > s.u.recvLimit || int64(charge) > s.u.r.maxBytes) {
+			s.mu.Unlock()
+			return ErrCapacity
+		}
 		budget := s.u.r.payloadChanged()
 		if !s.u.udp || len(s.pending) < 1024 && s.inBytes+s.outBytes+charge <= s.u.recvLimit && s.u.r.reserve(charge) {
 			if !s.u.udp {
@@ -506,6 +508,10 @@ func (s *session) finishRemote(m wire.Metadata, claimed bool) {
 }
 
 func (s *session) receive(seg wire.Segment) error {
+	return s.receiveContext(s.u.ctx, seg)
+}
+
+func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
 	m := seg.Meta
 	clientType := wire.ClientType(m.Type)
 	if (s.u.server == nil && clientType && m.Type != 4 && m.Type != 5) || (s.u.server != nil && !clientType) {
@@ -562,7 +568,7 @@ func (s *session) receive(seg wire.Segment) error {
 		if !s.remoteClose {
 			s.graceDeadline = now.Add(s.gapGrace())
 		}
-		s.remoteClose, s.closeTarget, s.closeStatus = true, target, m.Status
+		s.remoteClose, s.closeTarget = true, target
 		s.moveContiguous(now)
 		ready := s.recv >= s.closeTarget
 		var reply wire.Metadata
@@ -599,6 +605,10 @@ func (s *session) receive(seg wire.Segment) error {
 			s.abort(wire.ErrProtocol)
 			return wire.ErrProtocol
 		}
+		if len(seg.Body) > s.u.recvLimit || int64(len(seg.Body)) > s.u.r.maxBytes {
+			s.mu.Unlock()
+			return ErrCapacity
+		}
 		s.recv++
 		for {
 			if s.closed {
@@ -606,6 +616,10 @@ func (s *session) receive(seg wire.Segment) error {
 				// This record belongs to a session that closed under receive
 				// backpressure. Its frame is consumed; siblings remain usable.
 				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				s.mu.Unlock()
+				return err
 			}
 			budget := s.u.r.payloadChanged()
 			if s.discarding {
@@ -619,8 +633,8 @@ func (s *session) receive(seg wire.Segment) error {
 			select {
 			case <-ch:
 			case <-budget:
-			case <-s.u.ctx.Done():
-				return ErrClosed
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 			s.mu.Lock()
 		}
@@ -879,11 +893,7 @@ func (s *session) output() (time.Time, error) {
 		if s.u.server == nil && !s.established && o.m.Type != 2 {
 			break
 		}
-		if o.m.Type == 4 {
-			if len(s.out) != 0 {
-				break
-			}
-		} else if len(frames) >= window {
+		if len(frames) >= window {
 			break
 		}
 		s.pending[0] = nil
@@ -900,7 +910,7 @@ func (s *session) output() (time.Time, error) {
 		frames = append(frames, o)
 		next = minTime(next, now.Add(s.rto(1)))
 	}
-	if s.closing && len(s.out) == 0 && len(s.pending) > 0 && s.pending[0].m.Type != 4 && s.peerWindow == 0 {
+	if s.closing && len(s.out) == 0 && len(s.pending) > 0 && s.peerWindow == 0 {
 		deadline := s.drainProgress.Add(3 * time.Second)
 		if !now.Before(deadline) {
 			s.mu.Unlock()
@@ -943,7 +953,38 @@ func (s *session) output() (time.Time, error) {
 	// Encoding and serialized socket writes may take measurable time. Rebuild
 	// deadlines from each actual send, never from an obsolete batch timestamp.
 	s.mu.Lock()
-	next = s.lastRecv.Add(60 * time.Second)
+	next = s.nextOutputDeadline()
+	s.mu.Unlock()
+	return next, nil
+}
+
+func waitSessions(ctx context.Context, sessions []*session) {
+	for _, s := range sessions {
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// UDP close is also prepublished before WriteTo to accept a racing response.
+func (s *session) controlSent(typ byte) {
+	if typ != 2 && typ != 4 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if typ == 2 {
+		s.openSent = true
+	} else {
+		s.closeSent = true
+	}
+}
+
+// nextOutputDeadline runs under mu after actual serialized sends.
+func (s *session) nextOutputDeadline() time.Time {
+	next := s.lastRecv.Add(60 * time.Second)
 	for _, o := range s.out {
 		next = minTime(next, o.last.Add(s.rto(o.attempts)))
 	}
@@ -959,16 +1000,5 @@ func (s *session) output() (time.Time, error) {
 	if s.closing && len(s.out) == 0 && len(s.pending) > 0 && s.peerWindow == 0 {
 		next = minTime(next, s.drainProgress.Add(3*time.Second))
 	}
-	s.mu.Unlock()
-	return next, nil
-}
-
-func waitSessions(ctx context.Context, sessions []*session) {
-	for _, s := range sessions {
-		select {
-		case <-s.done:
-		case <-ctx.Done():
-			return
-		}
-	}
+	return next
 }

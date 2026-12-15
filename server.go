@@ -10,6 +10,8 @@ import (
 	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 	"net"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -71,21 +73,23 @@ func (v *usage) configure(quotas []Quota) {
 	}
 }
 
+func floorDiv(n, d int64) int64 {
+	q := n / d
+	if n%d < 0 {
+		q--
+	}
+	return q
+}
+
 func (v *usage) add(at int64, n uint64) {
 	if n == 0 {
 		return
 	}
-	slot := at / v.width
-	if at%v.width < 0 {
-		slot--
-	}
+	slot := floorDiv(at, v.width)
 	index := (slot%quotaBucketCount + quotaBucketCount) % quotaBucketCount
 	b := &v.buckets[index]
 	if b.firstBytes != 0 {
-		oldSlot := b.first / v.width
-		if b.first%v.width < 0 {
-			oldSlot--
-		}
+		oldSlot := floorDiv(b.first, v.width)
 		if oldSlot > slot {
 			return // stale, out-of-order accounting cannot evict newer usage
 		}
@@ -133,6 +137,7 @@ type Server struct {
 	startupDone       chan struct{}
 	startupOnce       sync.Once
 	cfg               ServerConfig
+	bindings          []PortSpec
 	pattern           trafficpattern.Pattern
 	r                 *resources
 	mu                sync.Mutex
@@ -182,14 +187,23 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	hosts := map[string]string{}
 	for k, v := range cfg.DNS.Hosts {
-		hosts[k] = v
+		key := strings.TrimSuffix(strings.ToLower(k), ".")
+		if _, exists := hosts[key]; exists {
+			return nil, model.Invalid("dns.hosts", "ambiguous normalized hostname")
+		}
+		hosts[key] = v
 	}
 	cfg.DNS.Hosts = hosts
 	g, e := buildRegistry(cfg.Users)
 	if e != nil {
 		return nil, e
 	}
-	s := &Server{cfg: cfg, pattern: p, registry: g, r: newResources(cfg.Limits, true), usage: map[string]*usage{}, underlays: map[*underlay]bool{}, ready: make(chan struct{}), startupDone: make(chan struct{}), closedDone: make(chan struct{})}
+	bindings, e := model.ExpandPorts(cfg.Ports)
+	if e != nil {
+		return nil, e
+	}
+	cfg.Ports = nil // construction owns the validated expansion
+	s := &Server{bindings: bindings, cfg: cfg, pattern: p, registry: g, r: newResources(cfg.Limits, true), usage: map[string]*usage{}, underlays: map[*underlay]bool{}, ready: make(chan struct{}), startupDone: make(chan struct{}), closedDone: make(chan struct{})}
 	for _, u := range g.users {
 		v := &usage{current: true}
 		v.configure(u.user.Quotas)
@@ -236,20 +250,29 @@ func (s *Server) SetUsers(users []User) error {
 	return nil
 }
 
-// New admissions use the current registry policy only when the authenticated
-// credential still exists. Existing sessions retain their own snapshots.
-func (s *Server) admissionUser(authenticated User) (User, bool, bool) {
+// admitUser validates the current credential and policy, checks draining/quota,
+// and pins accounting under the same lock used to publish SetUsers.
+// Callers preserve the underlay -> server lock order.
+func (s *Server) admitUser(authenticated User) (User, *usage, error) {
 	hash, err := mc.Credential(authenticated.Name, authenticated.Password, authenticated.HashedPassword)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed || s.draining {
+		return User{}, nil, ErrClosed
+	}
 	if err == nil && s.registry != nil {
 		for _, u := range s.registry.users {
 			if u.user.Name == authenticated.Name && u.hash == hash {
-				return u.user, true, s.draining
+				v := s.usage[u.user.Name]
+				if v == nil || !v.current || !s.quotaOKLocked(u.user, time.Now().Unix()) {
+					return User{}, nil, ErrCapacity
+				}
+				v.active++
+				return u.user, v, nil
 			}
 		}
 	}
-	return User{}, false, s.draining
+	return User{}, nil, errors.New("credential revoked")
 }
 
 func (s *Server) listenerFailed(err error) {
@@ -272,6 +295,7 @@ func (s *Server) discover(nonce, metadata []byte) (cipher.AEAD, mc.Key, User, er
 func (s *Server) discoverContext(ctx context.Context, nonce, metadata []byte) (cipher.AEAD, mc.Key, User, error) {
 	var n mc.Nonce
 	copy(n[:], nonce)
+retry:
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, mc.Key{}, User{}, err
@@ -295,7 +319,7 @@ func (s *Server) discoverContext(ctx context.Context, nonce, metadata []byte) (c
 				}
 			}
 		}
-		keys := append([][3]mc.Key(nil), g.keys...)
+		keys := g.keys // published slices are immutable; slot changes replace them
 		g.mu.Unlock()
 		for _, hint := range []bool{true, false} {
 			if !hint && s.cfg.UserHintMandatory {
@@ -315,15 +339,20 @@ func (s *Server) discoverContext(ctx context.Context, nonce, metadata []byte) (c
 						same := s.registry == g
 						s.mu.Unlock()
 						if !same {
-							goto retry
+							continue retry
 						}
 						return a, k, u.user, nil
 					}
 				}
 			}
 		}
+		s.mu.Lock()
+		same := s.registry == g
+		s.mu.Unlock()
+		if !same {
+			continue
+		}
 		return nil, mc.Key{}, User{}, errors.New("authentication failed")
-	retry:
 	}
 }
 func (s *Server) Serve(ctx context.Context) error {
@@ -339,17 +368,16 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.serving = true
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	s.mu.Unlock()
-	ports, _ := model.ExpandPorts(s.cfg.Ports)
 	var ls []net.Listener
 	var ps []net.PacketConn
 	var addresses []ListenerAddress
 	var startErr error
-	for _, p := range ports {
+	for _, p := range s.bindings {
 		if s.ctx.Err() != nil {
 			startErr = s.ctx.Err()
 			break
 		}
-		a := net.JoinHostPort(s.cfg.ListenAddress, itoa(p.Port))
+		a := net.JoinHostPort(s.cfg.ListenAddress, strconv.Itoa(p.Port))
 		if p.Network == "tcp" {
 			l, e := listen(s.ctx, s.cfg.Transport, "tcp", a)
 			if e != nil {
@@ -580,19 +608,6 @@ func (s *Server) quotaOKAt(u User, at time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.quotaOKLocked(u, at.Unix())
-}
-
-// admitUsage pins the identity before publishing a session. SetUsers cannot
-// remove its counters between quota admission and session registration.
-func (s *Server) admitUsage(u User) *usage {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v := s.usage[u.Name]
-	if v == nil || !v.current || !s.quotaOKLocked(u, time.Now().Unix()) {
-		return nil
-	}
-	v.active++
-	return v
 }
 
 func (s *Server) releaseUsage(name string, v *usage) {

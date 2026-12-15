@@ -9,11 +9,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
-
-func parseDuration(s string) (time.Duration, error) { return time.ParseDuration(s) }
 
 type field struct {
 	name, kind string

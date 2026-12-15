@@ -39,11 +39,16 @@ jobs:
       version: ${{ steps.validate.outputs.version }}
       commit: ${{ steps.metadata.outputs.commit }}
       date: ${{ steps.metadata.outputs.date }}
+      epoch: ${{ steps.metadata.outputs.epoch }}
       prerelease: ${{ steps.validate.outputs.prerelease }}
       major: ${{ steps.validate.outputs.major }}
       minor: ${{ steps.validate.outputs.minor }}
       publish: ${{ steps.validate.outputs.publish }}
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
       - name: Validate release request
         id: validate
         env:
@@ -51,39 +56,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import re
-
-          number = r'(0|[1-9][0-9]*)'
-          identifier = r'(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-          semver = (
-              rf'v{number}\.{number}\.{number}'
-              rf'(?:-({identifier}(?:\.{identifier})*))?'
-              r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
-          )
-          tag = os.environ['REQUESTED_TAG']
-          match = re.fullmatch(semver, tag, flags=re.ASCII)
-          if not match:
-              raise SystemExit('Expected strict SemVer with a v prefix')
-          # Only Docker tags are normalized; binary metadata retains the Git tag.
-          docker_version = tag.replace('+', '_')
-          if len(docker_version) > 128:
-              raise SystemExit('Release tag exceeds the Docker tag length limit')
-          publish = os.environ['GITHUB_EVENT_NAME'] == 'push' or os.environ['DRY_RUN'] == 'false'
-          if publish and os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch':
-              if os.environ['GITHUB_REF'] != 'refs/heads/main':
-                  raise SystemExit('Manual publication must be dispatched from main')
-          values = {
-              'tag': tag, 'version': docker_version,
-              'major': match[1], 'minor': match[2],
-              'prerelease': str(match[4] is not None).lower(),
-              'publish': str(publish).lower(),
-          }
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              for key, value in values.items():
-                  print(f'{key}={value}', file=output)
-          PY
+          python3 scripts/release_policy.py validate
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -102,8 +75,9 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             test "$commit" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
           fi
-          date="$(date -u -d "@$(git show -s --format=%ct "$commit")" +'%Y-%m-%dT%H:%M:%SZ')"
-          printf 'commit=%s\ndate=%s\n' "$commit" "$date" >> "$GITHUB_OUTPUT"
+          epoch="$(git show -s --format=%ct "$commit")"
+          date="$(date -u -d "@$epoch" +'%Y-%m-%dT%H:%M:%SZ')"
+          printf 'commit=%s\ndate=%s\nepoch=%s\n' "$commit" "$date" "$epoch" >> "$GITHUB_OUTPUT"
 
   test:
     needs: prepare
@@ -123,10 +97,13 @@ jobs:
       - name: Verify and test
         run: |
           set -euo pipefail
+          test -z "$(gofmt -l .)"
+          python3 scripts/update_metrics.py --check
           go mod verify
           go vet ./...
           go test -race -count=1 ./...
           CGO_ENABLED=0 go build ./...
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
   binaries:
     needs: [prepare, test]
@@ -231,6 +208,7 @@ jobs:
           DOCKER_VERSION: ${{ needs.prepare.outputs.version }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
           DATE: ${{ needs.prepare.outputs.date }}
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
         run: |
           set -euo pipefail
           docker buildx create --name release-builder --driver docker-container --use
@@ -242,9 +220,10 @@ jobs:
             --build-arg VERSION="$VERSION" \
             --build-arg COMMIT="$COMMIT" \
             --build-arg DATE="$DATE" \
+            --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
             --tag "${IMAGE}:${DOCKER_VERSION}" \
             --provenance=false \
-            --output type=oci,dest=image/mieru-dbby.oci.tar \
+            --output type=oci,dest=image/mieru-dbby.oci.tar,rewrite-timestamp=true \
             .
 
           skopeo inspect --raw oci-archive:image/mieru-dbby.oci.tar |
@@ -264,46 +243,7 @@ jobs:
           DATE: ${{ needs.prepare.outputs.date }}
         run: |
           set -euo pipefail
-          image=mieru-dbby:smoke
-          name=mieru-dbby-smoke
-          cleanup() {
-            docker logs "$name" 2>&1 || true
-            docker rm -f "$name" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-
-          test "$(docker image inspect "$image" --format '{{.Config.User}}')" = '65532:65532'
-          test "$(docker run --rm "$image" version)" = \
-            "mieru-dbby $VERSION (commit $COMMIT, built $DATE)"
-          chmod a+r examples/server.json
-          docker run -d --name "$name" --network none --read-only \
-            --cap-drop ALL --security-opt no-new-privileges \
-            --mount "type=bind,src=$PWD/examples/server.json,dst=/etc/mieru-dbby/server.json,readonly" \
-            "$image"
-
-          ready=false
-          for ((i = 0; i < 30; i++)); do
-            test "$(docker inspect -f '{{.State.Running}}' "$name")" = true
-            if docker logs "$name" 2>&1 |
-                sed -n 's/^MIERU_DBBY_READY //p' |
-                jq -e '
-                  .version == 1 and .role == "server" and
-                  any(.listeners[];
-                    .network == "tcp" and .address == "127.0.0.1:8964")
-                ' >/dev/null; then
-              ready=true
-              break
-            fi
-            sleep 1
-          done
-          test "$ready" = true
-          pid="$(docker inspect -f '{{.State.Pid}}' "$name")"
-          sudo nsenter --target "$pid" --net \
-            timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8964'
-          docker kill --signal=TERM "$name"
-          exit_code="$(timeout 15 docker wait "$name")"
-          test "$exit_code" = 0
-          test "$(docker inspect -f '{{.State.OOMKilled}}' "$name")" = false
+          bash scripts/docker_smoke.sh
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -313,8 +253,46 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  publish:
+  preflight:
     needs: [prepare, binaries, docker]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      DOCKER_VERSION: ${{ needs.prepare.outputs.version }}
+      COMMIT: ${{ needs.prepare.outputs.commit }}
+      DATE: ${{ needs.prepare.outputs.date }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-binaries
+          path: dist/
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-image
+          path: image/
+      - name: Read-only publication preflight (including dry runs)
+        run: |
+          set -euo pipefail
+          export RELEASE_STATE_DIR
+          RELEASE_STATE_DIR="$(mktemp -d)"
+          export REGISTRY_AUTH_FILE="$RELEASE_STATE_DIR/registry-auth.json"
+          trap 'rm -rf "$RELEASE_STATE_DIR"' EXIT
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          bash scripts/release_preflight.sh
+
+  publish:
+    needs: [prepare, binaries, docker, preflight]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -330,213 +308,17 @@ jobs:
       DATE: ${{ needs.prepare.outputs.date }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: release-binaries
           path: dist/
-
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: release-image
           path: image/
-
-      - name: Revalidate artifacts and remote tag
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-
-          suffixes = (
-              'linux_amd64.tar.gz', 'linux_arm64.tar.gz', 'linux_386.tar.gz',
-              'linux_armv7.tar.gz', 'darwin_amd64.tar.gz', 'darwin_arm64.tar.gz',
-              'windows_amd64.zip',
-          )
-          expected = {f'mieru-dbby_{os.environ["TAG"]}_{suffix}' for suffix in suffixes}
-          actual = {p.name for p in Path('dist').iterdir()}
-          if actual != expected | {'SHA256SUMS.txt'}:
-              raise SystemExit('Expected exactly seven archives and SHA256SUMS.txt')
-          checksums = Path('dist/SHA256SUMS.txt').read_text().splitlines()
-          if len(checksums) != 7 or {line.split('  ', 1)[1] for line in checksums} != expected:
-              raise SystemExit('Unexpected checksum entries')
-          PY
-          (cd dist && sha256sum -c SHA256SUMS.txt)
-
-          skopeo inspect --raw oci-archive:image/mieru-dbby.oci.tar |
-            jq -e '
-              [.manifests[].platform |
-                .os + "/" + .architecture +
-                (if .variant then "/" + .variant else "" end)
-              ] | sort == ["linux/amd64", "linux/arm/v7", "linux/arm64"]
-            '
-
-          # Resolve lightweight tags and any annotated-tag chain using the API.
-          object="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object')"
-          for ((i = 0; i < 10; i++)); do
-            type="$(jq -r .type <<< "$object")"
-            sha="$(jq -r .sha <<< "$object")"
-            if [[ "$type" == commit ]]; then
-              break
-            fi
-            test "$type" = tag
-            object="$(gh api "repos/$GH_REPO/git/tags/$sha" --jq '.object')"
-          done
-          test "$type" = commit
-          test "$sha" = "$COMMIT"
-
-      - name: Calculate eligible rolling aliases
-        id: policy
-        run: |
-          set -euo pipefail
-          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-
-          temp = Path(os.environ['RUNNER_TEMP'])
-          releases = [release for page in json.loads((temp / 'releases.json').read_text()) for release in page]
-          stable = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?', re.ASCII)
-
-          def version(tag):
-              match = stable.fullmatch(tag)
-              return tuple(map(int, match.groups())) if match else None
-
-          tag = os.environ['TAG']
-          candidate = version(tag)
-          published = [
-              version(release['tag_name']) for release in releases
-              if not release['draft'] and not release['prerelease'] and version(release['tag_name']) is not None
-          ]
-          aliases = []
-          latest = False
-          if candidate is not None:
-              versions = published + [candidate]
-              major, minor, _ = candidate
-              if candidate == max(v for v in versions if v[:2] == candidate[:2]):
-                  aliases.append(f'{major}.{minor}')
-              if candidate == max(v for v in versions if v[0] == major):
-                  aliases.append(str(major))
-              latest = candidate == max(versions)
-              if latest:
-                  aliases.append('latest')
-          (temp / 'rolling-aliases.txt').write_text(''.join(f'{alias}\n' for alias in aliases))
-          existing = next((release for release in releases if release['tag_name'] == tag), None)
-          (temp / 'release-state.json').write_text(json.dumps(existing))
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print(f'latest={str(latest).lower()}', file=output)
-          PY
-
-      - name: Publish verified artifacts
-        env:
-          LATEST: ${{ steps.policy.outputs.latest }}
-        run: |
-          set -euo pipefail
-          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
-          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
-          printf '%s' "$GH_TOKEN" |
-            skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-
-          verify_index() {
-            jq -e '
-              [.manifests[].platform |
-                .os + "/" + .architecture +
-                (if .variant then "/" + .variant else "" end)
-              ] | sort == ["linux/amd64", "linux/arm/v7", "linux/arm64"]
-            ' "$1" >/dev/null
-          }
-          verify_metadata() {
-            local ref="$1" arch
-            for arch in amd64 arm64 arm; do
-              skopeo --override-os linux --override-arch "$arch" --override-variant "$(
-                if [[ "$arch" == arm ]]; then printf v7; fi
-              )" inspect --config "$ref" |
-                jq -e --arg commit "$COMMIT" --arg version "$TAG" --arg date "$DATE" '
-                  .config.Labels["org.opencontainers.image.revision"] == $commit and
-                  .config.Labels["org.opencontainers.image.version"] == $version and
-                  .config.Labels["org.opencontainers.image.created"] == $date
-                ' >/dev/null
-            done
-          }
-          archive=oci-archive:image/mieru-dbby.oci.tar
-          skopeo inspect --raw "$archive" > "$RUNNER_TEMP/source-index.json"
-          verify_index "$RUNNER_TEMP/source-index.json"
-          verify_metadata "$archive"
-          digest="$(skopeo manifest-digest "$RUNNER_TEMP/source-index.json")"
-          exact_tags=("$DOCKER_VERSION" "${DOCKER_VERSION#v}")
-
-          # Fail closed on registry errors; only a missing name/manifest is absent.
-          # Check every architecture before allowing an exact tag to be reused.
-          for tag in "${exact_tags[@]}"; do
-            ref="docker://${IMAGE}:${tag}"
-            if skopeo inspect --raw "$ref" > "$RUNNER_TEMP/remote-index.json" 2> "$RUNNER_TEMP/inspect-error"; then
-              verify_index "$RUNNER_TEMP/remote-index.json"
-              verify_metadata "$ref"
-            elif ! grep -Eiq 'manifest unknown|name unknown' "$RUNNER_TEMP/inspect-error"; then
-              cat "$RUNNER_TEMP/inspect-error" >&2
-              exit 1
-            fi
-          done
-
-          # Compare existing assets by bytes. Resume partial drafts without clobbering;
-          # an already published release must have the complete, identical asset set.
-          mkdir -p "$RUNNER_TEMP/existing-assets"
-          if [[ "$(jq -r 'if . == null then 0 else (.assets | length) end' "$RUNNER_TEMP/release-state.json")" != 0 ]]; then
-            gh release download "$TAG" --dir "$RUNNER_TEMP/existing-assets"
-          fi
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          temp = Path(os.environ['RUNNER_TEMP'])
-          release = json.loads((temp / 'release-state.json').read_text())
-          expected = {path.name: path for path in Path('dist').iterdir()}
-          existing = {path.name: path for path in (temp / 'existing-assets').iterdir()}
-          if existing.keys() - expected.keys():
-              raise SystemExit('Existing release contains unexpected assets')
-          for name, path in existing.items():
-              if hashlib.sha256(path.read_bytes()).digest() != hashlib.sha256(expected[name].read_bytes()).digest():
-                  raise SystemExit(f'Existing asset differs: {name}; refusing replacement')
-          missing = sorted(expected.keys() - existing.keys())
-          if release is not None and not release['draft'] and missing:
-              raise SystemExit('Published release is incomplete; refusing modification')
-          (temp / 'missing-assets.txt').write_text(''.join(f'dist/{name}\n' for name in missing))
-          PY
-
-          if [[ "$(jq -r '. == null' "$RUNNER_TEMP/release-state.json")" == true ]]; then
-            flags=()
-            if [[ "$PRERELEASE" == true ]]; then
-              flags+=(--prerelease)
-            fi
-            gh release create "$TAG" --verify-tag --draft --title "$TAG" \
-              --generate-notes --latest=false "${flags[@]}"
-          fi
-          mapfile -t missing < "$RUNNER_TEMP/missing-assets.txt"
-          if ((${#missing[@]})); then
-            gh release upload "$TAG" "${missing[@]}"
-          fi
-
-          # Publish the same OCI archive that passed the smoke test, preserving digests.
-          verify_remote() {
-            local ref="$1"
-            skopeo inspect --raw "$ref" > "$RUNNER_TEMP/published-index.json"
-            verify_index "$RUNNER_TEMP/published-index.json"
-            test "$(skopeo manifest-digest "$RUNNER_TEMP/published-index.json")" = "$digest"
-          }
-          for tag in "${exact_tags[@]}"; do
-            ref="docker://${IMAGE}:${tag}"
-            skopeo copy --all --preserve-digests "$archive" "$ref"
-            verify_remote "$ref"
-          done
-
-          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --latest="$LATEST"
-
-          # Copy aliases from the verified immutable digest, after the release is public.
-          while IFS= read -r alias; do
-            ref="docker://${IMAGE}:${alias}"
-            skopeo copy --all --preserve-digests "docker://${IMAGE}@${digest}" "$ref"
-            verify_remote "$ref"
-          done < "$RUNNER_TEMP/rolling-aliases.txt"
+      - name: Revalidate and publish verified artifacts
+        run: bash scripts/release_publish.sh

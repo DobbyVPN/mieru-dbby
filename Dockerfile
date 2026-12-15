@@ -17,6 +17,9 @@ ARG TARGETVARIANT
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG DATE=unknown
+ARG SOURCE_DATE_EPOCH
+
+RUN go version > /out-toolchain.txt
 
 RUN set -eu; \
     if [ "$TARGETARCH" = "arm" ]; then \
@@ -47,6 +50,9 @@ LABEL org.opencontainers.image.source="https://github.com/DobbyVPN/mieru-dbby" \
 
 COPY --from=build /etc/ssl/certs/ca-certificates.crt \
      /etc/ssl/certs/ca-certificates.crt
+
+COPY --from=build /out-toolchain.txt /usr/share/mieru-dbby/toolchain.txt
+COPY --from=build /src/LICENSE /src/UPSTREAM.json /usr/share/mieru-dbby/
 
 COPY --from=build --chmod=0555 /out/mieru-dbby \
      /usr/local/bin/mieru-dbby

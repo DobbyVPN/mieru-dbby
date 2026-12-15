@@ -42,3 +42,31 @@ func TestValidationBounds(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestMinimumReceiveCapacity(t *testing.T) {
+	for _, capacity := range []int{1, 1024, 32767, 32768, 4 << 20} {
+		c := ClientConfig{Username: "alice", Password: "test-only", Servers: []Endpoint{{Host: "192.0.2.1", Ports: []PortSpec{{Port: 8964, Network: "udp"}}}}, Limits: Limits{MaxSessionRecvBytes: capacity}}
+		err := ValidateClient(&c)
+		if (err == nil) != (capacity >= 32768) {
+			t.Fatal(capacity, err)
+		}
+		s := ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{{Name: "alice", Password: "test-only"}}, Limits: Limits{MaxSessionRecvBytes: capacity}}
+		if err = ValidateServer(&s); (err == nil) != (capacity >= 32768) {
+			t.Fatal(capacity, err)
+		}
+	}
+}
+
+func TestMixedQuotaPrecisionBound(t *testing.T) {
+	for _, days := range []int{1, 2, 6, 7, 365, 3660} {
+		u := User{Name: "alice", Password: "test-only", Quotas: []Quota{{Days: 1, Megabytes: 1}, {Days: days, Megabytes: 2}}}
+		err := ValidateUsers([]User{u})
+		if (err == nil) != (days <= 6) {
+			t.Fatal(days, err)
+		}
+		u.Quotas = u.Quotas[1:]
+		if err = ValidateUsers([]User{u}); err != nil {
+			t.Fatal("single window rejected", days, err)
+		}
+	}
+}

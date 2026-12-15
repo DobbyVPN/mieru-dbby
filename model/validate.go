@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/hex"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -83,10 +84,18 @@ func ValidateUsers(us []User) error {
 		if len(u.Quotas) > 64 {
 			return Invalid("quotas", "more than 64")
 		}
+		shortest, longest := int64(math.MaxInt64), int64(0)
 		for _, q := range u.Quotas {
 			if q.Days < 1 || q.Days > 3660 || q.Megabytes < 1 || q.Megabytes > 1<<40 {
 				return Invalid("quota", "days must be 1..3660 and megabytes 1..2^40")
 			}
+			seconds := int64(q.Days) * 86400
+			shortest, longest = min(shortest, seconds), max(longest, seconds)
+		}
+		// 128 fixed buckets; the boundary approximation must stay within 5%
+		// of every configured interval, including mixed short/long windows.
+		if (longest+126)/127 > shortest/20 {
+			return Invalid("quotas", "longest window requires bucket width above 5% of shortest window")
 		}
 	}
 	return nil
@@ -107,6 +116,9 @@ func limits(l *Limits, server bool) error {
 		if *x.p == 0 {
 			*x.p = d
 		}
+	}
+	if l.MaxSessionRecvBytes < 32768 {
+		return Invalid("limits.maxSessionRecvBytes", "must be at least 32768 bytes")
 	}
 	if l.ReplayCapacity != nil && (*l.ReplayCapacity < 0 || *l.ReplayCapacity > 4194304) {
 		return Invalid("limits.replayCapacity", "outside 0..4194304")

@@ -8,7 +8,7 @@ D-1 specifies its intermediate timing constants so each change can be rehearsed 
 
 ## D-1 — UDP close, pending-data drain and receive-gap handling
 
-Replace baseline single-stage UDP close with a closing phase followed by finalization. A local close rejects new writes and unblocks waiting local I/O while protocol workers continue draining. Preserve bytes already readable after finalization. Reads drain readable data before a terminal result; do not erase received bytes to complete a close. A local Close call need not wait for the full remote handshake; owner-level Shutdown waits within its context budget.
+Replace baseline single-stage UDP close with a closing phase followed by finalization. A local close rejects new writes and unblocks waiting local I/O while protocol workers continue draining. Preserve bytes already readable after remote close and finalization while the application still owns the stream. Reads drain those bytes before the terminal result; protocol finalization must not erase them. **[dbby choice, ownership clarification]** An explicit client application `Close()` relinquishes unread inbound bytes immediately and releases their capacity; reads after that application close have no readable-tail guarantee. Server egress cleanup retains its own draining ownership until the proxy worker finishes. A local Close call need not wait for the full remote handshake; owner-level Shutdown waits within its context budget.
 
 ### Outbound close
 

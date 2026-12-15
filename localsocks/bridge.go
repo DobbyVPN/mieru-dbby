@@ -174,11 +174,14 @@ func (b *Bridge) Close() error {
 	return nil
 }
 func (b *Bridge) CloseContext(ctx context.Context) error {
-	e := b.Close()
-	if ctx.Err() != nil {
+	// The lifetime watcher owns cleanup even if this caller stops waiting.
+	b.cancel()
+	select {
+	case <-b.watchDone:
+		return nil
+	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return e
 }
 
 // Wait reports an unexpected listener failure after all bridge workers stop.
@@ -379,7 +382,13 @@ func (b *Bridge) associate(ctx context.Context, c net.Conn) {
 	} else {
 		relay, e = (&net.ListenConfig{}).ListenPacket(ctx, "udp", "127.0.0.1:0")
 	}
+	if ctx.Err() != nil {
+		e = ctx.Err()
+	}
 	if e != nil {
+		if relay != nil {
+			relay.Close()
+		}
 		_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
 		return
 	}

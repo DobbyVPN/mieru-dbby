@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/DobbyVPN/mieru-dbby/compat"
+	"github.com/DobbyVPN/mieru-dbby/internal/socks"
+	"github.com/DobbyVPN/mieru-dbby/internal/wire"
 	"io"
 	"net"
 	"runtime"
@@ -20,7 +22,7 @@ func ptr[T any](v T) *T { return &v }
 
 type testKey struct{}
 
-func startServer(t *testing.T, network string, mode int, legacy bool) (*Server, string) {
+func startServer(t *testing.T, network string, mode int, legacy bool, mtus ...int) (*Server, string) {
 	t.Helper()
 	cfg := ServerConfig{ListenAddress: "127.0.0.1", Ports: []PortSpec{{Port: 8964, Network: network}}, Users: []User{{Name: "alice", Password: "test-only", AllowLoopbackIP: true}, {Name: "bob", Password: "other-test", AllowLoopbackIP: true}}, UnsafeLegacyUDP: legacy, TrafficPattern: &TrafficPattern{Seed: ptr(int32(0)), LowEntropy: &LowEntropy{Mode: ptr(mode)}, Padding: &Padding{MaxMiddlePaddingLen: ptr(0), MaxEndPaddingLen: ptr(0)}}, Limits: Limits{ReplayCapacity: ptr(128)}, Transport: Transport{StreamListen: func(ctx context.Context, n, a string) (net.Listener, error) {
 		if ctx.Value(testKey{}) != "server" {
@@ -46,6 +48,9 @@ func startServer(t *testing.T, network string, mode int, legacy bool) (*Server, 
 		}
 		return nil, errors.New("unknown synthetic host")
 	}}}
+	if len(mtus) > 0 {
+		cfg.MTU = mtus[0]
+	}
 	s, e := NewServer(cfg)
 	if e != nil {
 		t.Fatal(e)
@@ -72,11 +77,15 @@ func startServer(t *testing.T, network string, mode int, legacy bool) (*Server, 
 	}
 	return s, s.Listeners()[0].Address
 }
-func testClient(t *testing.T, network, address string, mode int, legacy, noWait bool, user, password string) *Client {
+func testClient(t *testing.T, network, address string, mode int, legacy, noWait bool, user, password string, mtus ...int) *Client {
 	t.Helper()
 	host, p, _ := net.SplitHostPort(address)
 	port, _ := strconv.Atoi(p)
-	c, e := NewClient(ClientConfig{Username: user, Password: password, Servers: []Endpoint{{Host: host, Ports: []PortSpec{{Port: port, Network: network}}}}, UnsafeLegacyUDP: legacy, HandshakeNoWait: noWait, TrafficPattern: &TrafficPattern{Seed: ptr(int32(0)), LowEntropy: &LowEntropy{Mode: ptr(mode)}, Padding: &Padding{MaxMiddlePaddingLen: ptr(0), MaxEndPaddingLen: ptr(0)}}, Limits: Limits{MaxUnderlays: 1, ReplayCapacity: ptr(128)}, Transport: Transport{Dialer: func(ctx context.Context, n, a string) (net.Conn, error) {
+	mtu := 0
+	if len(mtus) > 0 {
+		mtu = mtus[0]
+	}
+	c, e := NewClient(ClientConfig{MTU: mtu, Username: user, Password: password, Servers: []Endpoint{{Host: host, Ports: []PortSpec{{Port: port, Network: network}}}}, UnsafeLegacyUDP: legacy, HandshakeNoWait: noWait, TrafficPattern: &TrafficPattern{Seed: ptr(int32(0)), LowEntropy: &LowEntropy{Mode: ptr(mode)}, Padding: &Padding{MaxMiddlePaddingLen: ptr(0), MaxEndPaddingLen: ptr(0)}}, Limits: Limits{MaxUnderlays: 1, ReplayCapacity: ptr(128)}, Transport: Transport{Dialer: func(ctx context.Context, n, a string) (net.Conn, error) {
 		if ctx.Value(testKey{}) != "client" {
 			return nil, errors.New("lost dial context")
 		}
@@ -335,10 +344,13 @@ func TestNegativeAuthenticationAndModes(t *testing.T) {
 	for _, network := range []string{"tcp", "udp"} {
 		t.Run("auth/"+network, func(t *testing.T) {
 			_, a := startServer(t, network, 0, false)
+			dst := tcpDestination(t)
+			healthy := testClient(t, network, a, 0, false, false, "alice", "test-only")
+			transfer(t, healthy, testContext(t), dst, 32)
 			c := testClient(t, network, a, 0, false, false, "alice", "wrong-test")
 			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), testKey{}, "client"), 150*time.Millisecond)
 			defer cancel()
-			if conn, e := c.Dial(ctx, "tcp", "127.0.0.1:9"); e == nil {
+			if conn, e := c.Dial(ctx, "tcp", dst); e == nil {
 				conn.Close()
 				t.Fatal("wrong credential admitted")
 			}
@@ -347,10 +359,13 @@ func TestNegativeAuthenticationAndModes(t *testing.T) {
 	for _, legacyServer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mismatch/serverLegacy%v", legacyServer), func(t *testing.T) {
 			s, a := startServer(t, "udp", 0, legacyServer)
+			dst := tcpDestination(t)
+			healthy := testClient(t, "udp", a, 0, legacyServer, false, "alice", "test-only")
+			transfer(t, healthy, testContext(t), dst, 32)
 			c := testClient(t, "udp", a, 0, !legacyServer, false, "alice", "test-only")
 			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), testKey{}, "client"), 150*time.Millisecond)
 			defer cancel()
-			if conn, e := c.Dial(ctx, "tcp", "127.0.0.1:9"); e == nil {
+			if conn, e := c.Dial(ctx, "tcp", dst); e == nil {
 				conn.Close()
 				t.Fatal("cross-mode transfer admitted")
 			}
@@ -392,5 +407,26 @@ func TestConstructionAndCancellation(t *testing.T) {
 	}
 	if _, e := compat.FromMieruURI("mieru://bad"); e == nil {
 		t.Fatal("invalid import")
+	}
+}
+
+func TestMTUAndFirstWriteOverhead(t *testing.T) {
+	for _, mtu := range []int{1280, 1400, 1500} {
+		for mode := 0; mode <= 4; mode++ {
+			t.Run(fmt.Sprintf("mtu%d/mode%d", mtu, mode), func(t *testing.T) {
+				_, address := startServer(t, "udp", mode, false, mtu)
+				c := testClient(t, "udp", address, mode, false, true, "alice", "test-only", mtu)
+				dst := tcpDestination(t)
+				addr, _ := socks.ParseAddr(dst)
+				request, _ := socks.Request(1, addr)
+				for _, total := range []int{1023, 1024, 1025} {
+					transfer(t, c, testContext(t), dst, total-len(request))
+				}
+				cap := wire.MaxFragment(true, mtu, mode)
+				for _, size := range []int{cap - 1, cap, cap + 1, 32769} {
+					transfer(t, c, testContext(t), dst, size)
+				}
+			})
+		}
 	}
 }

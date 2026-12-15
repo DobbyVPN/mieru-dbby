@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -176,6 +177,95 @@ func TestBadArguments(t *testing.T) {
 		var b bytes.Buffer
 		if e := run(context.Background(), args, &b, &b); e == nil {
 			t.Fatal(args)
+		}
+	}
+}
+
+func TestReadyAtomicCompetingPublishers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ready.json")
+	data := []byte(`{"version":1,"role":"client","socksAddress":"127.0.0.1:1080"}`)
+	stop := make(chan struct{})
+	var observations atomic.Int32
+	observed := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				observed <- nil
+				return
+			default:
+			}
+			b, err := os.ReadFile(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				observed <- err
+				return
+			}
+			observations.Add(1)
+			if !bytes.Equal(b, append(append([]byte(nil), data...), '\n')) {
+				observed <- fmt.Errorf("observed incomplete readiness: %q", b)
+				return
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	winners := make(chan func(), 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cleanup, err := writeReady(path, data)
+			if err == nil {
+				winners <- cleanup
+			} else if !errors.Is(err, os.ErrExist) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	deadline := time.Now().Add(time.Second)
+	for observations.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if observations.Load() == 0 {
+		t.Error("observer never saw published file")
+	}
+	close(stop)
+	if err := <-observed; err != nil {
+		t.Error(err)
+	}
+	close(winners)
+	count := 0
+	for cleanup := range winners {
+		count++
+		cleanup()
+	}
+	if count != 1 {
+		t.Fatal("publication winners", count)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 0 {
+		t.Fatal("temporary or owned artifact leaked", entries, err)
+	}
+}
+
+func TestRoleParsingAndStartupUsage(t *testing.T) {
+	for _, args := range [][]string{
+		{"-config", "client"}, {"-config", "server"},
+		{"-config", "client", "server"}, {"client", "-config", "server"},
+		{"server", "-config", "missing.json"}, {"client", "-config", "bad.yaml"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if err := run(context.Background(), args, &stdout, &stderr); err == nil {
+			t.Fatal(args)
+		}
+		if strings.Count(stderr.String(), "usage: mieru-dbby") != 1 {
+			t.Fatal("missing/duplicate startup usage", args, stderr.String())
+		}
+		if len(args) == 2 && !strings.Contains(stderr.String(), "usage:") {
+			t.Fatal("flag value became role", args)
 		}
 	}
 }

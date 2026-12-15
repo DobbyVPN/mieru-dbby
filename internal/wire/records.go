@@ -27,31 +27,28 @@ func sealBody(a cipher.AEAD, n mc.Nonce, m Metadata, b []byte, polarity byte) ([
 	}
 	return out, nil
 }
-func openBody(a cipher.AEAD, n mc.Nonce, m Metadata, b []byte) ([]byte, error) {
+func openBody(a cipher.AEAD, n mc.Nonce, m Metadata, b []byte) ([]byte, []byte, error) {
 	if m.Length == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if m.Low() {
 		v, e := codec.Decode(b[:m.Length], int(m.Extracted), int(m.Mode), m.Mask, m.Rotation)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		b = append(v, b[m.Length:]...)
 	}
 	v, e := a.Open(nil, n[:], b, nil)
 	if e != nil {
-		return nil, ErrPayloadAuth
+		return nil, nil, ErrPayloadAuth
 	}
-	return v, nil
+	return v, b, nil
 }
 
 // Datagram is deterministic: the caller supplies the final nonce and both pads.
 func Datagram(a cipher.AEAD, n mc.Nonce, m Metadata, body, pre, post []byte, legacy bool, p byte) ([]byte, error) {
 	if e := validateRecord(m, body, pre, post); e != nil {
 		return nil, e
-	}
-	if len(pre) != int(m.Prefix) || len(post) != int(m.Suffix) {
-		return nil, ErrProtocol
 	}
 	b, e := m.Marshal()
 	if e != nil {
@@ -99,7 +96,7 @@ func OpenDatagram(a cipher.AEAD, b []byte, legacy bool) (Segment, error) {
 		np = mc.Inc(n)
 	}
 	body := b[72+int(m.Prefix) : len(b)-int(m.Suffix)]
-	v, e = openBody(a, np, m, body)
+	v, _, e = openBody(a, np, m, body)
 	return Segment{m, v}, e
 }
 
@@ -179,21 +176,14 @@ func (s *Stream) Read(r io.Reader, onBlock func([]byte, bool) error) (Segment, e
 	}
 	if m.Length > 0 {
 		candidate := mc.Inc(s.Nonce)
-		v, e = openBody(s.AEAD, candidate, m, b[int(m.Prefix):n-int(m.Suffix)])
+		var authenticated []byte
+		v, authenticated, e = openBody(s.AEAD, candidate, m, b[int(m.Prefix):n-int(m.Suffix)])
 		if e != nil {
 			return seg, e
 		}
 		s.Nonce = candidate
 		if onBlock != nil {
-			body := b[int(m.Prefix) : n-int(m.Suffix)]
-			if m.Low() {
-				raw, er := codec.Decode(body[:m.Length], int(m.Extracted), int(m.Mode), m.Mask, m.Rotation)
-				if er != nil {
-					return seg, er
-				}
-				body = append(raw, body[m.Length:]...)
-			}
-			if e = onBlock(body, false); e != nil {
+			if e = onBlock(authenticated, false); e != nil {
 				return seg, e
 			}
 		}

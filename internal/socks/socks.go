@@ -2,6 +2,7 @@
 package socks
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"github.com/DobbyVPN/mieru-dbby/model"
@@ -147,21 +148,10 @@ func ReadUDP(b []byte) (model.Addr, []byte, error) {
 	if len(b) < 7 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
 		return model.Addr{}, nil, ErrFrame
 	}
-	r := &sliceReader{b: b[3:]}
+	r := bytes.NewReader(b[3:])
 	a, e := ReadAddr(r)
 	if e != nil {
 		return a, nil, e
 	}
-	return a, r.b, nil
-}
-
-type sliceReader struct{ b []byte }
-
-func (r *sliceReader) Read(b []byte) (int, error) {
-	if len(r.b) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(b, r.b)
-	r.b = r.b[n:]
-	return n, nil
+	return a, b[len(b)-r.Len():], nil
 }

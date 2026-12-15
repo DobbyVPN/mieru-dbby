@@ -294,14 +294,8 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		if e == nil && nbytes != len(v) {
 			e = io.ErrShortWrite
 		}
-		if e == nil && (m.Type == 2 || m.Type == 4) {
-			s.mu.Lock()
-			if m.Type == 2 {
-				s.openSent = true
-			} else {
-				s.closeSent = true
-			}
-			s.mu.Unlock()
+		if e == nil {
+			s.controlSent(m.Type)
 		}
 		return e
 	}
@@ -372,15 +366,7 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 				}
 			}
 		}
-		if m.Type == 2 || m.Type == 4 {
-			s.mu.Lock()
-			if m.Type == 2 {
-				s.openSent = true
-			} else {
-				s.closeSent = true
-			}
-			s.mu.Unlock()
-		}
+		s.controlSent(m.Type)
 		return nil
 	}
 	e = wire.WriteFull(u.conn, v)
@@ -388,14 +374,8 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		u.cancel()
 		u.conn.Close()
 	}
-	if e == nil && (m.Type == 2 || m.Type == 4) {
-		s.mu.Lock()
-		if m.Type == 2 {
-			s.openSent = true
-		} else {
-			s.closeSent = true
-		}
-		s.mu.Unlock()
+	if e == nil {
+		s.controlSent(m.Type)
 	}
 	return e
 }
@@ -411,6 +391,7 @@ func (u *underlay) run() {
 func (u *underlay) readTCP() {
 	r := io.Reader(timeoutReader{u})
 	var stopAuth func() bool
+	admissionCtx := u.ctx
 	if u.server != nil {
 		head := make([]byte, 72)
 		deadline := u.authDeadline
@@ -422,6 +403,7 @@ func (u *underlay) readTCP() {
 		// This budget also covers discovery, the first body, admission and
 		// failure discard. Ordinary read timeouts start only after admission.
 		authCtx, cancelAuth := context.WithDeadline(u.ctx, deadline)
+		admissionCtx = authCtx
 		stop := lifecycle.AfterFunc(authCtx, func() { u.conn.Close() })
 		stopAuth = func() bool {
 			stopped := stop()
@@ -458,9 +440,10 @@ func (u *underlay) readTCP() {
 	first := true
 	for {
 		if !first || u.server == nil {
-			_ = u.conn.SetReadDeadline(time.Now().Add(u.readTimeout()))
+			_ = u.conn.SetReadDeadline(u.nextReadDeadline())
 		}
-		seg, e := u.recvCipher.Read(r, func(b []byte, initial bool) error {
+		counted := &countingReader{r: r}
+		seg, e := u.recvCipher.Read(counted, func(b []byte, initial bool) error {
 			if initial && u.server != nil {
 				return nil
 			}
@@ -473,6 +456,7 @@ func (u *underlay) readTCP() {
 			}
 			return nil
 		})
+		u.receivedBytes.Add(uint64(counted.n))
 		if e != nil {
 			if ne, ok := e.(net.Error); ok && ne.Timeout() { // Partial implicit records cannot safely be resumed.
 				return
@@ -482,7 +466,6 @@ func (u *underlay) readTCP() {
 			}
 			return
 		}
-		u.receivedBytes.Add(uint64(len(seg.Body) + 48))
 		if !wire.Fresh(seg.Meta.Timestamp, time.Now()) {
 			return
 		}
@@ -496,7 +479,7 @@ func (u *underlay) readTCP() {
 		u.mu.Lock()
 		u.last = time.Now()
 		u.mu.Unlock()
-		if e = u.dispatch(seg, u.peer, u.key, u.user); e != nil {
+		if e = u.dispatchContext(admissionCtx, seg, u.peer, u.key, u.user); e != nil {
 			return
 		}
 		if stopAuth != nil {
@@ -505,6 +488,7 @@ func (u *underlay) readTCP() {
 			}
 			stopAuth = nil
 			u.authDeadline = time.Time{}
+			admissionCtx = u.ctx
 			r = timeoutReader{u}
 		}
 		if u.server != nil && u.handshaking {
@@ -630,6 +614,9 @@ func (u *underlay) readUDP() {
 	}
 }
 func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user User) error {
+	return u.dispatchContext(u.ctx, seg, peer, key, user)
+}
+func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer net.Addr, key mc.Key, user User) error {
 	m := seg.Meta
 	u.mu.Lock()
 	id := u.sid(m.ID, peer)
@@ -649,47 +636,60 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 				return nil
 			}
 		}
-		current, authorized, draining := u.server.admissionUser(user)
-		if u.closed || u.ctx.Err() != nil || draining {
+		if u.closed || ctx.Err() != nil {
 			u.mu.Unlock()
-			return nil
+			return ctx.Err()
 		}
-		if !authorized {
-			u.mu.Unlock()
-			tmp := newSession(u, m.ID, peer, key, user)
-			defer tmp.cancel()
-			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID}, nil)
-		}
-		user = current
 		if u.admission == nil {
 			u.admission = make(chan struct{}, u.server.cfg.Limits.AcceptBacklog)
 		}
-		handedOff := false
+		admission := u.admission
+		u.mu.Unlock()
 		if u.udp {
 			select {
-			case u.admission <- struct{}{}:
+			case admission <- struct{}{}:
 			default:
-				u.mu.Unlock()
 				return nil
 			}
-			defer func() {
-				if !handedOff {
-					<-u.admission
-				}
-			}()
+		} else {
+			select {
+			case admission <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		defer func() { <-admission }()
+		u.mu.Lock()
+		if u.closed || ctx.Err() != nil {
+			u.mu.Unlock()
+			return ErrClosed
 		}
 		if !u.r.admit() {
 			u.mu.Unlock()
-			return nil
-		}
-		usage := u.server.admitUsage(user)
-		if usage == nil {
-			u.r.sessions.Add(-1)
-			u.mu.Unlock()
+			if u.udp {
+				return nil
+			}
 			tmp := newSession(u, m.ID, peer, key, user)
 			defer tmp.cancel()
 			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Status: 1}, nil)
 		}
+		current, usage, err := u.server.admitUser(user)
+		if err != nil {
+			u.r.sessions.Add(-1)
+			u.mu.Unlock()
+			if errors.Is(err, ErrClosed) {
+				return err
+			}
+			tmp := newSession(u, m.ID, peer, key, user)
+			defer tmp.cancel()
+			status := byte(0)
+			if errors.Is(err, ErrCapacity) {
+				status = 1
+			}
+			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Status: status}, nil)
+		}
+		user = current
+		handedOff := false
 		s = newSession(u, m.ID, peer, key, user)
 		s.usage = usage
 		s.proxyActive = true
@@ -704,7 +704,7 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 		s.established = true
 		u.sessions[id] = s
 		u.mu.Unlock()
-		if e := s.receive(seg); e != nil {
+		if e := s.receiveContext(ctx, seg); e != nil {
 			s.abort(e)
 			return e
 		}
@@ -721,9 +721,6 @@ func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user Us
 		handedOff = true
 		go func() {
 			defer u.r.wg.Done()
-			if u.udp {
-				<-u.admission
-			}
 			u.server.proxy(s)
 		}()
 		return nil
@@ -763,7 +760,7 @@ func (r timeoutReader) Read(b []byte) (int, error) {
 					return n, e
 				}
 			}
-			_ = r.u.conn.SetReadDeadline(time.Now().Add(r.u.readTimeout()))
+			_ = r.u.conn.SetReadDeadline(r.u.nextReadDeadline())
 			if n > 0 {
 				return n, nil
 			}
@@ -771,4 +768,15 @@ func (r timeoutReader) Read(b []byte) (int, error) {
 		}
 		return n, e
 	}
+}
+
+// nextReadDeadline uses remaining idle time, including activity from writes.
+func (u *underlay) nextReadDeadline() time.Time {
+	if u.server != nil && u.server.cfg.TCPIdleTimeout != 0 {
+		u.mu.Lock()
+		last := u.last
+		u.mu.Unlock()
+		return last.Add(u.server.cfg.TCPIdleTimeout)
+	}
+	return time.Now().Add(u.readTimeout())
 }

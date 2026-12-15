@@ -7,6 +7,7 @@ import (
 	"github.com/DobbyVPN/mieru-dbby/internal/socks"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,7 +22,6 @@ func (s *Server) policy(ctx context.Context, u User, a Addr, cmd byte, resolved 
 	}
 	if !resolved {
 		h := strings.ToLower(strings.TrimSuffix(a.Host, "."))
-		ip := net.ParseIP(h)
 		if ip != nil {
 			if ip.IsLoopback() && !u.AllowLoopbackIP || ip.IsPrivate() && !u.AllowPrivateIP {
 				return socks.ReplyError(2)
@@ -195,10 +195,7 @@ func (s *Server) udpProxy(ctx context.Context, c *session) {
 	stop := lifecycle.AfterFunc(ctx, func() { pc.Close() })
 	defer stop()
 	_, port, _ := net.SplitHostPort(pc.LocalAddr().String())
-	var n int
-	for _, b := range []byte(port) {
-		n = n*10 + int(b-'0')
-	}
+	n, _ := strconv.Atoi(port)
 	if s.reply(c, 0, Addr{Host: "0.0.0.0", Port: n}) != nil {
 		return
 	}

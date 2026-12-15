@@ -29,6 +29,15 @@ jobs:
       - name: Verify dependencies
         run: go mod verify
 
+      - name: Formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Release policy regressions
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Exact repository measurements
+        run: python3 scripts/update_metrics.py --check
+
       - name: Vet
         run: go vet ./...
 
@@ -43,3 +52,22 @@ jobs:
 
       - name: Linux ARMv7 build
         run: CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build ./...
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build container and exercise packaged application
+        run: |
+          set -euo pipefail
+          export VERSION=dev COMMIT="$GITHUB_SHA"
+          export SOURCE_DATE_EPOCH
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export DATE
+          DATE="$(date -u -d "@$SOURCE_DATE_EPOCH" +'%Y-%m-%dT%H:%M:%SZ')"
+          docker build --build-arg VERSION --build-arg COMMIT --build-arg DATE \
+            --build-arg SOURCE_DATE_EPOCH --tag mieru-dbby:smoke .
+          bash scripts/docker_smoke.sh

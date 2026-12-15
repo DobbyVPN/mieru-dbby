@@ -6,9 +6,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/DobbyVPN/mieru-dbby/internal/configio"
 	"github.com/DobbyVPN/mieru-dbby/model"
-	"io"
+	"reflect"
 	"strconv"
+	"strings"
+	"time"
 )
 
 const maxInput = 1 << 20
@@ -19,58 +22,66 @@ func strict(data []byte, out any) error {
 	if len(data) > maxInput {
 		return errInput
 	}
-	d := json.NewDecoder(bytes.NewReader(data))
-	if e := checkJSON(d, 0); e != nil {
+	v, e := configio.JSON(data)
+	if e != nil {
 		return e
 	}
-	if _, e := d.Token(); e != io.EOF {
-		return errInput
+	if e = exactKeys(v, reflect.TypeOf(out).Elem()); e != nil {
+		return e
 	}
-	d = json.NewDecoder(bytes.NewReader(data))
+	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if e := d.Decode(out); e != nil {
 		return errors.New("invalid or unknown compatibility field")
 	}
 	return nil
 }
-func checkJSON(d *json.Decoder, depth int) error {
-	if depth > 32 {
-		return errInput
+
+// RawMessage sections are validated against their explicit schema by their
+// own decoder. Map keys (such as DNS hostnames) are data, not schema fields.
+func exactKeys(v any, t reflect.Type) error {
+	if t == reflect.TypeOf(json.RawMessage{}) || v == nil {
+		return nil
 	}
-	t, e := d.Token()
-	if e != nil {
-		return errInput
+	if t.Kind() == reflect.Pointer {
+		return exactKeys(v, t.Elem())
 	}
-	if delim, ok := t.(json.Delim); ok {
-		switch delim {
-		case '{':
-			seen := map[string]bool{}
-			for d.More() {
-				t, e := d.Token()
-				if e != nil {
-					return errInput
+	switch t.Kind() {
+	case reflect.Struct:
+		fields := map[string]reflect.Type{}
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			key := strings.Split(f.Tag.Get("json"), ",")[0]
+			if key != "" && key != "-" {
+				fields[key] = f.Type
+			}
+		}
+		if m, ok := v.(map[string]any); ok {
+			for k, x := range m {
+				ft, ok := fields[k]
+				if !ok {
+					return errors.New("unknown compatibility field: " + k)
 				}
-				s, ok := t.(string)
-				if !ok || seen[s] {
-					return errors.New("duplicate JSON key")
-				}
-				seen[s] = true
-				if e = checkJSON(d, depth+1); e != nil {
+				if e := exactKeys(x, ft); e != nil {
 					return e
 				}
 			}
-			_, e = d.Token()
-			return e
-		case '[':
-			for d.More() {
-				if e = checkJSON(d, depth+1); e != nil {
+		}
+	case reflect.Slice:
+		if a, ok := v.([]any); ok {
+			for _, x := range a {
+				if e := exactKeys(x, t.Elem()); e != nil {
 					return e
 				}
 			}
-			_, e = d.Token()
-			return e
-		default:
-			return errInput
+		}
+	case reflect.Map:
+		if m, ok := v.(map[string]any); ok {
+			for _, x := range m {
+				if e := exactKeys(x, t.Elem()); e != nil {
+					return e
+				}
+			}
 		}
 	}
 	return nil
@@ -373,7 +384,7 @@ func FromUpstreamServerJSON(data []byte) (model.ServerConfig, error) {
 	if d.AdvancedSettings != nil {
 		c.UserHintMandatory = d.AdvancedSettings.UserHintIsMandatory
 		if d.AdvancedSettings.TCPIdleTimeout != "" {
-			v, e := parseDuration(d.AdvancedSettings.TCPIdleTimeout)
+			v, e := time.ParseDuration(d.AdvancedSettings.TCPIdleTimeout)
 			if e != nil {
 				return model.ServerConfig{}, e
 			}

@@ -17,8 +17,6 @@ import (
 	"time"
 )
 
-func itoa(n int) string { return strconv.Itoa(n) }
-
 type binding struct {
 	host, network string
 	port          int
@@ -127,12 +125,33 @@ retry:
 		f = 3
 	}
 	var usable []*underlay
+	keep := c.underlays[:0]
+	var retired []*underlay
 	for _, u := range c.underlays {
 		u.mu.Lock()
 		ok := !u.closed && u.disabledAt.IsZero() && u.sentBytes.Load() < uint64(512<<20)<<f && u.receivedBytes.Load() < uint64(512<<20)<<f && (!u.udp || time.Since(u.created) < 60*time.Second)
+		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && u.disabledAt.IsZero()
+		if retire {
+			u.closed = true
+		}
 		u.mu.Unlock()
+		if retire {
+			retired = append(retired, u)
+			continue
+		}
+		keep = append(keep, u)
 		if ok {
 			usable = append(usable, u)
+		}
+	}
+	c.underlays = keep
+	for _, old := range retired {
+		old.cancel()
+		if old.conn != nil {
+			old.conn.Close()
+		}
+		if old.pc != nil {
+			old.pc.Close()
 		}
 	}
 	n, e := trafficpattern.Uniform(len(usable)*f + 1)
@@ -227,7 +246,7 @@ retry:
 	return s, nil
 }
 func (c *Client) connect(ctx context.Context) (*underlay, error) {
-	ctx, cancel := operation(ctx, c.cfg.Limits.DialTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Limits.DialTimeout)
 	defer cancel()
 	stop := lifecycle.AfterFunc(c.life, cancel)
 	defer stop()
@@ -255,7 +274,7 @@ func (c *Client) connect(ctx context.Context) (*underlay, error) {
 		if ip.To16() == nil {
 			continue
 		}
-		address := net.JoinHostPort(ip.String(), itoa(b.port))
+		address := net.JoinHostPort(ip.String(), strconv.Itoa(b.port))
 		u := makeUnderlay(context.WithoutCancel(ctx), c.r, c.pattern, c.cfg.MTU, c.cfg.Limits.MaxSessionRecvBytes, c.cfg.UnsafeLegacyUDP)
 		u.key = mc.Derive(h, mc.Slot(time.Now()))
 		u.user = User{Name: c.cfg.Username}
@@ -377,16 +396,28 @@ func (p *proxyConn) Write(b []byte) (int, error) {
 		p.session.signal()
 		p.session.mu.Unlock()
 		pre := p.pending
-		p.pending = nil
 		first := min(len(b), 32768-len(pre))
 		v := make([]byte, len(pre)+first)
 		copy(v, pre)
 		copy(v[len(pre):], b[:first])
 		n, e := p.session.Write(v)
+		accepted := n
 		n = max(0, n-len(pre))
 		if e != nil {
+			p.session.mu.Lock()
+			uncommitted := accepted == 0 && !p.session.opened && !p.session.openSent && p.session.send == 0 && p.session.u.ctx.Err() == nil
+			if uncommitted {
+				p.session.handshakeDeadline = time.Time{}
+				p.session.signal()
+			}
+			p.session.mu.Unlock()
+			if !uncommitted {
+				p.pending = nil
+				p.session.abort(e)
+			}
 			return n, e
 		}
+		p.pending = nil
 		if n < len(b) {
 			more, e := p.session.Write(b[n:])
 			return n + more, e
@@ -473,8 +504,14 @@ func (p *packetStream) WriteTo(b []byte, a net.Addr) (int, error) {
 	if e != nil {
 		return 0, e
 	}
-	_, e = p.Conn.Write(v)
+	n, e := p.Conn.Write(v)
+	if e == nil && n != len(v) {
+		e = io.ErrShortWrite
+	}
 	if e != nil {
+		if n > 0 {
+			p.Conn.Close()
+		}
 		return 0, e
 	}
 	return len(b), nil
@@ -482,8 +519,12 @@ func (p *packetStream) WriteTo(b []byte, a net.Addr) (int, error) {
 func (p *packetStream) ReadFrom(b []byte) (int, net.Addr, error) {
 	p.rm.Lock()
 	defer p.rm.Unlock()
-	v, e := socks.ReadFrame(p.Conn)
+	reader := &countingReader{r: p.Conn}
+	v, e := socks.ReadFrame(reader)
 	if e != nil {
+		if reader.n > 0 {
+			p.Conn.Close()
+		}
 		return 0, nil, e
 	}
 	a, v, e := socks.ReadUDP(v)

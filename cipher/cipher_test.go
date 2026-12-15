@@ -13,6 +13,10 @@ func TestScheduleHintAndCarry(t *testing.T) {
 	if e != nil || !bytes.Equal(h[:], hx("3d13bbb840f05e50f98ddbf7a1d0e3f6b0bbcbaaf4719cab48400c85132f6bf0")) {
 		t.Fatal(h, e)
 	}
+	pre, err := Credential("alice", "", "3D13BBB840F05E50F98DDBF7A1D0E3F6B0BBCBAAF4719CAB48400C85132F6BF0")
+	if err != nil || pre != h {
+		t.Fatal(pre, err)
+	}
 	for _, r := range []struct {
 		slot      int64
 		salt, key string
@@ -108,5 +112,25 @@ func TestNonceAllocation(t *testing.T) {
 	n, e := fresh(bytes.NewReader(make([]byte, 24)), "alice", func(b []byte) error { b[0] = 0xaa; return nil })
 	if e != nil || n[0] != 0xaa || !MatchesHint(n, "alice") {
 		t.Fatal(n, e)
+	}
+}
+
+func TestDeterministicNonceOverlap(t *testing.T) {
+	var a Allocator
+	var k Key
+	var n Nonce
+	n[23] = 255
+	if e := a.Reserve(k, n, true, false); e != nil {
+		t.Fatal(e)
+	}
+	for _, v := range []Nonce{n, Inc(n), Dec(n)} {
+		if e := a.Reserve(k, v, true, false); e != ErrNonceReuse {
+			t.Fatal("overlap missed", v, e)
+		}
+	}
+	a.Capacity = 2
+	n[23] = 20
+	if e := a.Reserve(k, n, false, false); e != ErrNonceReuse {
+		t.Fatal("budget not enforced")
 	}
 }

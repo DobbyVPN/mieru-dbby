@@ -5,10 +5,10 @@ import (
 	"errors"
 	mc "github.com/DobbyVPN/mieru-dbby/cipher"
 	"github.com/DobbyVPN/mieru-dbby/replay"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 func resolve(ctx context.Context, t Transport, host string) ([]net.IP, error) {
@@ -236,10 +236,6 @@ func (r *resources) admit() bool {
 		}
 	}
 }
-func operation(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, d)
-}
-
 func (r *resources) track(s *session) { r.all.Store(s, struct{}{}) }
 func (r *resources) releaseSession(s *session) {
 	if _, ok := r.all.LoadAndDelete(s); ok {
@@ -252,3 +248,10 @@ func (r *resources) releaseSession(s *session) {
 func (r *resources) discardAll() {
 	r.all.Range(func(k, v any) bool { s := k.(*session); s.abort(ErrClosed); s.discard(); return true })
 }
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (r *countingReader) Read(b []byte) (int, error) { n, err := r.r.Read(b); r.n += n; return n, err }

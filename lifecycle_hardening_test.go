@@ -61,7 +61,8 @@ func TestApplicationCloseReleasesUnreadOwnership(t *testing.T) {
 func TestCloseWhileTCPIntakeIsBackpressured(t *testing.T) {
 	s, _, _ := unitUDP(t)
 	s.u.udp = false
-	s.u.r.maxBytes = 1 // the incoming record cannot enter the delivery queue
+	s.u.r.maxBytes = 6
+	s.u.r.reserve(6) // occupied capacity; another owner can eventually release it
 	done := make(chan error, 1)
 	go func() {
 		done <- s.receive(wire.Segment{Meta: wire.Metadata{Type: 7, ID: s.id, Seq: 0}, Body: []byte("unread")})
@@ -69,6 +70,7 @@ func TestCloseWhileTCPIntakeIsBackpressured(t *testing.T) {
 	hardeningWait(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.recv == 1 })
 	s.finalize(nil)
 	s.Close()
+	s.u.r.release(6)
 	select {
 	case err := <-done:
 		if err != nil {
@@ -424,39 +426,52 @@ func TestUnexpectedServerListenerFailure(t *testing.T) {
 }
 
 func TestDeferredCONNECTPreservesCallerDeadlines(t *testing.T) {
-	_, address := startServer(t, "tcp", 0, false)
-	c := testClient(t, "tcp", address, 0, false, true, "alice", "test-only")
-	conn, err := c.Dial(testContext(t), "tcp", tcpDestination(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	p := conn.(*proxyConn)
-	rd, wd := time.Now().Add(time.Hour), time.Now().Add(2*time.Hour)
-	conn.SetReadDeadline(rd)
-	conn.SetWriteDeadline(wd)
-	if _, err = conn.Write([]byte("handshake")); err != nil {
-		t.Fatal(err)
-	}
-	got := make([]byte, 9)
-	if _, err = io.ReadFull(conn, got); err != nil || !bytes.Equal(got, maskedResponse("handshake")) {
-		t.Fatal(string(got), err)
-	}
-	p.mu.Lock()
-	read, write, handshake := p.rd, p.wd, p.handshakeDeadline
-	p.mu.Unlock()
-	if read != rd || write != wd || !handshake.IsZero() {
-		t.Fatal("handshake clobbered caller deadlines", read, write, handshake)
-	}
-	// An already-expired caller deadline must bound the deferred handshake too.
-	other, err := c.Dial(testContext(t), "tcp", tcpDestination(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	other.SetWriteDeadline(time.Now().Add(-time.Second))
-	if _, err = other.Write([]byte("blocked")); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatal("handshake ignored caller write deadline", err)
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			_, address := startServer(t, network, 0, false)
+			c := testClient(t, network, address, 0, false, true, "alice", "test-only")
+			conn, err := c.Dial(testContext(t), "tcp", tcpDestination(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			p := conn.(*proxyConn)
+			rd, wd := time.Now().Add(time.Hour), time.Now().Add(2*time.Hour)
+			conn.SetReadDeadline(rd)
+			conn.SetWriteDeadline(wd)
+			if _, err = conn.Write([]byte("handshake")); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, 9)
+			if _, err = io.ReadFull(conn, got); err != nil || !bytes.Equal(got, maskedResponse("handshake")) {
+				t.Fatal(string(got), err)
+			}
+			p.mu.Lock()
+			read, write, handshake := p.rd, p.wd, p.handshakeDeadline
+			p.mu.Unlock()
+			if read != rd || write != wd || !handshake.IsZero() {
+				t.Fatal("handshake clobbered caller deadlines", read, write, handshake)
+			}
+			// An already-expired caller deadline must bound the deferred handshake too.
+			other, err := c.Dial(testContext(t), "tcp", tcpDestination(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			other.SetWriteDeadline(time.Now().Add(-time.Second))
+			if _, err = other.Write([]byte("blocked")); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("handshake ignored caller write deadline", err)
+			}
+			other.SetWriteDeadline(time.Now().Add(time.Second))
+			if _, err = other.Write([]byte("retried")); err != nil {
+				t.Fatal(err)
+			}
+			retry := make([]byte, 7)
+			if _, err = io.ReadFull(other, retry); err != nil || !bytes.Equal(retry, maskedResponse("retried")) {
+				t.Fatal("deferred retry lost request", retry, err)
+			}
+
+		})
 	}
 }
 

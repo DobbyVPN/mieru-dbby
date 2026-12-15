@@ -119,3 +119,17 @@ func FuzzBinary(f *testing.F) {
 		}
 	})
 }
+
+func TestJSONExactSchemaSpelling(t *testing.T) {
+	for _, text := range []string{
+		`{"USERS":[{"name":"alice","password":"test-only"}],"portBindings":[{"port":8964,"protocol":"TCP"}]}`,
+		`{"users":[{"Name":"alice","password":"test-only"}],"portBindings":[{"port":8964,"protocol":"TCP"}]}`,
+		`{"users":[{"name":"alice","password":"test-only","AllowLoopbackIP":true}],"portBindings":[{"port":8964,"protocol":"TCP"}]}`,
+		`{"users":[{"name":"alice","password":"test-only"}],"portBindings":[{"Port":8964,"protocol":"TCP"}]}`,
+		`{"users":[{"name":"alice","password":"test-only"}],"portBindings":[{"port":8964,"protocol":"TCP"}],"trafficPattern":{"Nonce":{"type":0}}}`,
+	} {
+		if _, err := FromUpstreamServerJSON([]byte(text)); err == nil {
+			t.Fatal("accepted schema alias", text)
+		}
+	}
+}

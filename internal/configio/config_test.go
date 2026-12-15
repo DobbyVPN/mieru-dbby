@@ -57,3 +57,19 @@ func TestRejectInvalid(t *testing.T) {
 		t.Fatal("unknown format")
 	}
 }
+
+func TestTOMLInlineDefinitionConflicts(t *testing.T) {
+	for _, text := range []string{
+		"a.b=1\n[a]\nc=2", "a.b.c=1\n[a.b]\nd=2", "a={b=1}\na.c=2", "a={b={c=1}}\n[a.b]\nd=2", "a={b=1}\n[a]\nc=2",
+		"a={b=1,}", "a={,b=1}", "a={b=1,,c=2}", "a=[{b=1}]\n[[a]]\nc=2", "a=[]\n[[a]]\nc=2",
+	} {
+		if _, err := TOML([]byte(text)); err == nil {
+			t.Fatal("accepted conflicting definition", text)
+		}
+	}
+	for _, text := range []string{"a={}", "a={b=1,c={d=2}}", "a=[{b=1},{b=2}]", "[[a]]\nb=1\n[[a]]\nb=2"} {
+		if _, err := TOML([]byte(text)); err != nil {
+			t.Fatal(text, err)
+		}
+	}
+}

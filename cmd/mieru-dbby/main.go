@@ -36,21 +36,12 @@ func main() {
 		os.Exit(1)
 	}
 }
-func run(ctx context.Context, args []string, out, errOut io.Writer) error {
+func run(ctx context.Context, args []string, out, errOut io.Writer) (runErr error) {
 	if len(args) == 1 {
 		switch args[0] {
 		case "version", "-version", "--version":
 			_, err := fmt.Fprintf(out, "mieru-dbby %s (commit %s, built %s)\n", version, commit, date)
 			return err
-		}
-	}
-	role := ""
-	clean := []string{}
-	for _, arg := range args {
-		if (arg == "client" || arg == "server") && role == "" {
-			role = arg
-		} else {
-			clean = append(clean, arg)
 		}
 	}
 	fs := flag.NewFlagSet("mieru-dbby", flag.ContinueOnError)
@@ -59,10 +50,37 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	format := fs.String("format", "", "json or toml (default: extension)")
 	readyFile := fs.String("socks-ready-file", "", "client readiness JSON file")
 	shutdown := fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown deadline")
+	usageShown, started := false, false
 	fs.Usage = func() {
+		if usageShown {
+			return
+		}
+		usageShown = true
 		fmt.Fprintln(errOut, "usage: mieru-dbby {client|server} -config <path> [options]")
 		fmt.Fprintln(errOut, "       mieru-dbby {version|-version|--version}")
 		fs.PrintDefaults()
+	}
+	defer func() {
+		if runErr != nil && !started {
+			fs.Usage()
+		}
+	}()
+	role := ""
+	clean := []string{}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if strings.HasPrefix(arg, "-") {
+			clean = append(clean, arg)
+			name, _, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			if fs.Lookup(name) != nil && !hasValue && i+1 < len(args) {
+				i++
+				clean = append(clean, args[i])
+			}
+		} else if (arg == "client" || arg == "server") && role == "" {
+			role = arg
+		} else {
+			clean = append(clean, arg)
+		}
 	}
 	if e := fs.Parse(clean); e != nil {
 		return e
@@ -192,6 +210,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if _, e = fmt.Fprintf(out, "MIERU_DBBY_READY %s\n", data); e != nil {
 		return e
 	}
+	started = true
 	select {
 	case <-ctx.Done():
 		deadline, cancel := context.WithTimeout(context.WithoutCancel(ctx), *shutdown)
@@ -206,68 +225,45 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return e
 	}
 }
+
+// A same-directory hard link publishes a complete inode with atomic no-replace
+// semantics. Keep it open until cleanup to prevent inode-identity reuse.
 func writeReady(path string, data []byte) (func(), error) {
-	reservation, e := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if e != nil {
-		return nil, e
-	}
-	original, e := reservation.Stat()
-	if e != nil {
-		reservation.Close()
-		os.Remove(path)
-		return nil, e
-	}
-	owned := original
-	held := reservation
-	var once sync.Once
-	cleanup := func() {
-		once.Do(func() {
-			if now, e := os.Lstat(path); e == nil && os.SameFile(owned, now) {
-				os.Remove(path)
-			}
-			held.Close()
-		})
-	}
 	tmp, e := os.CreateTemp(filepath.Dir(path), ".mieru-ready-*")
 	if e != nil {
-		cleanup()
 		return nil, e
 	}
 	published := false
 	defer func() {
+		os.Remove(tmp.Name())
 		if !published {
 			tmp.Close()
 		}
-		os.Remove(tmp.Name())
 	}()
 	if e = tmp.Chmod(0600); e == nil {
-		_, e = tmp.Write(append(data, '\n'))
+		_, e = tmp.Write(append(append([]byte(nil), data...), '\n'))
 	}
 	if e == nil {
 		e = tmp.Sync()
 	}
-	info, statErr := tmp.Stat()
-	if e == nil {
-		e = statErr
-	}
 	if e != nil {
-		cleanup()
 		return nil, e
 	}
-	now, e := os.Lstat(path)
-	if e != nil || !os.SameFile(original, now) {
-		cleanup()
-		return nil, errors.New("readiness reservation was replaced")
-	}
-	if e = os.Rename(tmp.Name(), path); e != nil {
-		cleanup()
+	owned, e := tmp.Stat()
+	if e != nil {
 		return nil, e
 	}
-	// Keep the published inode open until cleanup so an unlinked replacement
-	// cannot reuse its identity and be mistaken for an artifact we own.
-	reservation.Close()
-	held = tmp
-	owned = info
+	if e = os.Link(tmp.Name(), path); e != nil {
+		return nil, e
+	}
 	published = true
-	return cleanup, nil
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if now, err := os.Lstat(path); err == nil && os.SameFile(owned, now) {
+				os.Remove(path)
+			}
+			tmp.Close()
+		})
+	}, nil
 }
