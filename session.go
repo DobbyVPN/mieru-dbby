@@ -164,7 +164,9 @@ func (s *session) Read(b []byte) (int, error) {
 			s.mu.Unlock()
 			return n, nil
 		}
-		if s.closed || s.closing {
+		// Abort may still be waiting for its terminal frame. Drain the readable
+		// tail, then wait for finalization before exposing the owned result.
+		if s.closed || s.closing && !s.aborting {
 			e := s.err
 			if e == nil {
 				e = io.EOF
@@ -316,8 +318,8 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 
 func (s *session) finalize(e error) {
 	s.mu.Lock()
-	// The remote-completion owner has already captured the terminal result.
-	if s.remoteCompleting {
+	// A terminal owner captures its result before making a control observable.
+	if s.remoteCompleting || s.aborting {
 		e = s.err
 	}
 	if s.closed {
@@ -451,11 +453,12 @@ func (s *session) abort(e error) {
 	// the shared frame writer. Interruption and graceful Close must see it even
 	// while the terminal frame is still waiting to be written.
 	s.mu.Lock()
-	if s.closed || s.aborting || s.interrupted {
+	if s.closed || s.aborting || s.interrupted || s.remoteCompleting {
 		s.mu.Unlock()
 		return
 	}
 	s.aborting, s.closing = true, true
+	s.err = e
 	s.cancel()
 	s.signal()
 	s.mu.Unlock()
@@ -579,7 +582,7 @@ func (s *session) closeReply() error {
 // claimRemote runs under mu. Readiness, result and response sequence are one
 // transition, shared by receive and output; neither may send before claiming.
 func (s *session) claimRemote(e error) (wire.Metadata, bool) {
-	if s.closed || s.remoteCompleting {
+	if s.closed || s.aborting || s.remoteCompleting {
 		return wire.Metadata{}, false
 	}
 	s.remoteCompleting = true
@@ -609,7 +612,7 @@ func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
 		return wire.ErrProtocol
 	}
 	s.mu.Lock()
-	if s.closed || s.remoteCompleting {
+	if s.closed || s.aborting || s.remoteCompleting {
 		closed := s.closed
 		s.mu.Unlock()
 		if closed && s.u.udp && m.Type == 4 {
@@ -701,10 +704,10 @@ func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
 		}
 		s.recv++
 		for {
-			if s.closed {
+			if s.closed || s.aborting || s.remoteCompleting {
 				s.mu.Unlock()
-				// This record belongs to a session that closed under receive
-				// backpressure. Its frame is consumed; siblings remain usable.
+				// Terminal ownership stopped admission under receive backpressure.
+				// Its frame is consumed; siblings remain usable.
 				return nil
 			}
 			if err := ctx.Err(); err != nil {

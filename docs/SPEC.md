@@ -891,11 +891,11 @@ The following repository counts describe the current implementation rather than 
 
 | Metric | Count |
 |---|---:|
-| Tracked files | 86 |
+| Tracked files | 87 |
 | Production Go files | 26 |
-| Go test files | 35 |
-| Go source lines (excluding tests and vendor) | 7690 |
-| Top-level tests | 166 |
+| Go test files | 36 |
+| Go source lines (excluding tests and vendor) | 7708 |
+| Top-level tests | 170 |
 | Python release-policy tests | 16 |
 
 Add a measured-metrics table with placeholders explicitly marked **not measured** for binary size, idle RSS, RSS under stated concurrency, goroutine count, throughput, RTT/handshake latency, and impaired-UDP delivery. Later measurements must include hardware, OS, Go version, build options, load, directions, codec/transport and test date. Do not copy upstream performance claims.

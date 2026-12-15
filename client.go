@@ -410,11 +410,26 @@ type proxyConn struct {
 	finished            bool
 }
 
-func (p *proxyConn) Write(b []byte) (int, error) {
+// pendingError shares the handshake/cancellation boundary with handshake and
+// its cancellation callback. Successful handshakes detach from the Dial context;
+// pending I/O preserves that context's error even after a frame commits.
+func (p *proxyConn) pendingError(err error) error {
+	p.state.Lock()
+	defer p.state.Unlock()
+	if !p.finished {
+		if e := p.ctx.Err(); e != nil {
+			return e
+		}
+	}
+	return err
+}
+
+func (p *proxyConn) Write(b []byte) (n int, err error) {
 	p.writeLock.Lock()
 	defer p.writeLock.Unlock()
+	defer func() { err = p.pendingError(err) }()
 	if p.pending != nil {
-		if e := p.ctx.Err(); e != nil {
+		if e := p.pendingError(nil); e != nil {
 			return 0, e
 		}
 		p.session.mu.Lock()
@@ -461,7 +476,7 @@ func (p *proxyConn) handshake() error {
 	}
 	_, e := socks.ReadReply(p.session)
 	if e != nil {
-		return e
+		return p.pendingError(e)
 	}
 	p.state.Lock()
 	if p.ctx.Err() != nil {
