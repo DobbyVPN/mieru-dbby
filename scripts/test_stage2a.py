@@ -27,6 +27,7 @@ from pathlib import Path
 args=sys.argv[1:];root=Path(os.environ['REGISTRY_DIR'])
 if args[0]=='manifest-digest':
  print('sha256:'+hashlib.sha256(Path(args[1]).read_bytes()).hexdigest())
+ if os.environ.get('FAIL_PUBLISHED_DIGEST')=='true' and Path(args[1]).name=='published-index.json': sys.exit(1)
 elif '--raw' in args:
  if not (root/'remote').exists():
   (root/'missing').touch()
@@ -41,6 +42,12 @@ elif args[0]=='copy':
    time.sleep(.005)
  with (root/'copies').open('a') as f: f.write(args[-2]+'\\n')
  (root/'remote').write_bytes(Path(args[-2]).read_bytes())
+ if os.environ.get('PAUSE_AFTER_COPY')=='true':
+  (root/'copied').touch()
+  deadline=time.monotonic()+5
+  while not (root/'allow-verify').exists():
+   if time.monotonic()>deadline: sys.exit(2)
+   time.sleep(.005)
  if os.environ.get('REPLACE_AFTER_COPY')=='true':
   (root/'remote').write_text(json.dumps(dict(json.loads(Path(args[-2]).read_text()), different=True)))
 elif '--config' in args:
@@ -107,6 +114,37 @@ publish_exact_tag docker://test:v1.2.3 "$1" "$2"
                                     env=dict(env, RELEASE_STATE_DIR=temp, REPLACE_AFTER_COPY='true'), capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue((directory/'copies').exists())
+            self.assertIn(b'Published image digest differs', result.stderr)
+
+    def test_independent_writer_after_copy_fails_digest_verification(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            first, second, env = self.registry(directory)
+            with subprocess.Popen(self.command(first), cwd=ROOT,
+                                  env=dict(env, RELEASE_STATE_DIR=temp, PAUSE_AFTER_COPY='true'),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as publisher:
+                try:
+                    wait_file(directory/'copied')
+                    # Independent registry authority bypasses the workflow lock.
+                    (directory/'remote').write_bytes(second.read_bytes())
+                finally:
+                    (directory/'allow-verify').touch()
+                _, error = publisher.communicate(timeout=5)
+                self.assertNotEqual(publisher.returncode, 0, error)
+                self.assertIn(b'Published image digest differs', error)
+            self.assertEqual((directory/'copies').read_text().splitlines(), [str(first)])
+            self.assertEqual((directory/'remote').read_bytes(), second.read_bytes())
+
+    def test_post_copy_digest_command_failure_is_fatal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            first, _, env = self.registry(directory)
+            # Even matching stdout cannot turn a failed digest command into success.
+            result = subprocess.run(self.command(first), cwd=ROOT,
+                                    env=dict(env, RELEASE_STATE_DIR=temp, FAIL_PUBLISHED_DIGEST='true'),
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((directory/'remote').read_bytes(), first.read_bytes())
 
     def test_publication_requires_workflow_authority(self):
         with tempfile.TemporaryDirectory() as temp:

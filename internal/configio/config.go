@@ -362,6 +362,9 @@ func assignment(m map[string]any, s string, definitions map[string]string) error
 		return e
 	}
 	for _, key := range ks[:len(ks)-1] {
+		if _, array := m[key].(tableArray); array {
+			return errors.New("dotted key traverses TOML array table")
+		}
 		if definitions != nil {
 			id := fmt.Sprintf("%p/%s", m, key)
 			if definitions[id] == "table" {

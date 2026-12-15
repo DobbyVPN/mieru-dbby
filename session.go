@@ -47,6 +47,7 @@ type session struct {
 	incoming                                      [][]byte
 	buffer                                        []byte
 	inBytes, outBytes                             int
+	futureBytes                                   int
 	reorder                                       map[uint32]wire.Segment
 	pending                                       []*outgoing
 	out                                           map[uint32]*outgoing
@@ -277,12 +278,12 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 			return os.ErrDeadlineExceeded
 		}
 		charge := 3 * len(b)
-		if s.u.udp && (charge > s.u.recvLimit || int64(charge) > s.u.r.maxBytes) {
+		if s.u.udp && (charge > s.u.recvLimit || int64(charge) > s.u.r.maxBytes/2) {
 			s.mu.Unlock()
 			return ErrCapacity
 		}
 		budget := s.u.r.payloadChanged()
-		if !s.u.udp || len(s.pending) < 1024 && s.inBytes+s.outBytes+charge <= s.u.recvLimit && s.u.r.reserve(charge) {
+		if !s.u.udp || len(s.pending) < 1024 && s.outBytes+charge <= s.u.recvLimit && s.u.r.reserveSpeculative(charge) {
 			if !s.u.udp {
 				s.mu.Unlock()
 				return s.u.sendNew(s, wire.Metadata{Type: typ, ID: s.id, Fragment: fragment}, b)
@@ -291,7 +292,7 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 			m.Fragment = fragment
 			if e != nil {
 				if s.u.udp {
-					s.u.r.release(charge)
+					s.u.r.releaseSpeculative(charge)
 				}
 				s.mu.Unlock()
 				return e
@@ -323,10 +324,12 @@ func (s *session) finalize(e error) {
 	s.closed = true
 	s.err = e
 	s.cancel()
-	s.u.r.release(s.outBytes)
+	s.u.r.releaseSpeculative(s.outBytes)
 	s.outBytes = 0
 	s.pending = nil
 	s.out = nil
+	s.u.r.promote(s.futureBytes)
+	s.futureBytes = 0
 	for _, v := range s.reorder {
 		s.inBytes -= len(v.Body)
 		s.u.r.release(len(v.Body))
@@ -347,6 +350,8 @@ func (s *session) discard() {
 	s.mu.Unlock()
 }
 func (s *session) discardLocked() {
+	s.u.r.promote(s.futureBytes)
+	s.futureBytes = 0
 	s.u.r.release(s.inBytes)
 	s.inBytes = 0
 	s.buffer = nil
@@ -391,13 +396,14 @@ func (s *session) writeError() error {
 // the terminal control after any in-flight frame, preserving sibling framing.
 func (s *session) interrupt(err error) {
 	s.mu.Lock()
-	if s.closed || s.closing {
+	s.discardLocked()
+	if s.closed {
+		s.err = err
 		s.mu.Unlock()
 		return
 	}
 	s.closing = true
 	s.cancel()
-	s.discardLocked()
 	var m wire.Metadata
 	notify := !s.closeAttempted && (s.u.server != nil || s.openSent) && s.u.ctx.Err() == nil
 	if notify {
@@ -511,6 +517,8 @@ func (s *session) moveContiguous(now time.Time) {
 			break
 		}
 		delete(s.reorder, s.recv)
+		s.futureBytes -= len(v.Body)
+		s.u.r.promote(len(v.Body))
 		s.recv++
 		if len(v.Body) > 0 {
 			s.incoming = append(s.incoming, v.Body)
@@ -675,7 +683,7 @@ func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
 			if s.discarding {
 				seg.Body = nil
 			}
-			if len(s.incoming) < 4096 && s.inBytes+s.outBytes+len(seg.Body) <= s.u.recvLimit && s.u.r.reserve(len(seg.Body)) {
+			if len(s.incoming) < 4096 && s.inBytes+len(seg.Body) <= s.u.recvLimit && s.u.r.reserve(len(seg.Body)) {
 				break
 			}
 			ch := s.changed
@@ -718,21 +726,47 @@ func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
 		s.mu.Unlock()
 		return nil
 	}
-	// Future fragments must leave one maximum-size fragment and one queue slot
-	// for recv. Otherwise a full reorder queue can permanently reject the gap.
-	byteLimit, slots := s.u.recvLimit, 4096
-	if m.Seq > s.recv {
-		byteLimit -= wire.MaxFragment(true, s.u.mtu, 0)
+	// Future fragments use only half the receive capacity, regardless of the
+	// local MTU: a peer may send larger fragments. Keep a queue slot for recv.
+	slots := 4096
+	future := m.Seq > s.recv
+	if future {
 		slots--
 	}
-	if uint64(m.Seq)-uint64(s.recv) >= 4096 || len(s.reorder)+len(s.incoming) >= slots || s.inBytes+s.outBytes+len(seg.Body) > byteLimit || !s.u.r.reserve(len(seg.Body)) {
+	if uint64(m.Seq)-uint64(s.recv) >= 4096 || len(s.reorder)+len(s.incoming) >= slots || s.inBytes+len(seg.Body) > s.u.recvLimit || future && s.futureBytes+len(seg.Body) > s.u.recvLimit/2 {
 		s.mu.Unlock()
 		if m.Type == 2 {
 			return ErrCapacity
 		}
 		return nil
 	}
-	s.reorder[m.Seq] = seg
+	reserved := false
+	if future {
+		reserved = s.u.r.reserveSpeculative(len(seg.Body))
+	} else {
+		reserved = s.u.r.reserve(len(seg.Body))
+	}
+	if !reserved {
+		s.mu.Unlock()
+		if m.Type == 2 {
+			return ErrCapacity
+		}
+		return nil
+	}
+	// Contiguous input uses the delivery reserve immediately; future input is
+	// promoted when the gap closes.
+	if !future { // reserve() already charged it as contiguous.
+		if len(seg.Body) > 0 {
+			s.incoming = append(s.incoming, seg.Body)
+		}
+		s.recv++
+		if s.remoteClose {
+			s.graceDeadline = now.Add(s.gapGrace())
+		}
+	} else {
+		s.reorder[m.Seq] = seg
+		s.futureBytes += len(seg.Body)
+	}
 	s.inBytes += len(seg.Body)
 	if s.remoteClose && m.Seq < math.MaxUint32 {
 		s.closeTarget = max(s.closeTarget, m.Seq+1)
@@ -778,7 +812,7 @@ func (s *session) acknowledge(bound uint32, standalone bool) {
 			delete(s.out, k)
 			charge := 3 * len(o.b)
 			s.outBytes -= charge
-			s.u.r.release(charge)
+			s.u.r.releaseSpeculative(charge)
 			if s.slow {
 				s.cwnd = min(4096, s.cwnd+1)
 			} else {

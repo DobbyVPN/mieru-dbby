@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,7 +101,8 @@ func TestReadyOwnership(t *testing.T) {
 		t.Fatal("overwrote readiness")
 	}
 	info, e := os.Stat(p)
-	if e != nil || info.Mode().Perm() != 0600 {
+	// Windows reports writable files as 0666; Chmod does not set an ACL.
+	if e != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatal(info, e)
 	}
 	cleanup()
@@ -320,5 +322,33 @@ func TestReadyCleanupClosesHandlesAndPreservesReplacement(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil || len(entries) != 1 {
 		t.Fatal("temporary readiness artifact leaked", entries, err)
+	}
+}
+
+func TestReadyCleanupPreservesTemporaryReplacement(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ready")
+	cleanup, err := writeReady(path, []byte(`{"ready":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	matches, err := filepath.Glob(filepath.Join(dir, ".mieru-ready-*"))
+	if err != nil || len(matches) != 1 {
+		t.Fatal(matches, err)
+	}
+	tmp := matches[0]
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmp, []byte("unowned replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if data, err := os.ReadFile(tmp); err != nil || string(data) != "unowned replacement" {
+		t.Fatal("deleted unowned temporary replacement", string(data), err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("owned readiness remains", err)
 	}
 }

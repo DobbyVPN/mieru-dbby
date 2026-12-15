@@ -149,6 +149,9 @@ retry:
 		// Socket hooks may call back into the client. Close detached sockets
 		// outside mu, then retry selection against the current underlay set.
 		c.r.sessions.Add(-1)
+		// Detached sockets still occupy underlay capacity until Close completes.
+		c.pending += len(retired)
+		c.workers.Add(1)
 		c.mu.Unlock()
 		for _, old := range retired {
 			old.cancel()
@@ -159,6 +162,12 @@ retry:
 				old.pc.Close()
 			}
 		}
+		c.mu.Lock()
+		c.pending -= len(retired)
+		close(c.changed)
+		c.changed = make(chan struct{})
+		c.workers.Done()
+		c.mu.Unlock()
 		goto retry
 	}
 	n, e := trafficpattern.Uniform(len(usable)*f + 1)
@@ -547,6 +556,7 @@ func (p *packetStream) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 	a, v, e := socks.ReadUDP(v)
 	if e != nil {
+		p.interrupt(e)
 		return 0, nil, e
 	}
 	var addr net.Addr

@@ -115,20 +115,38 @@ func (s *Server) proxy(c *session) {
 		return
 	}
 	c.SetReadDeadline(time.Time{})
+	ready := c.finishAdmission
+	if !c.u.udp {
+		select {
+		case c.u.admission <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		var once sync.Once
+		ready = func() { once.Do(func() { <-c.u.admission }) }
+		defer ready()
+	}
+	// A request parsed during shutdown must not initiate new egress work.
+	s.mu.Lock()
+	draining := s.draining || s.closed
+	s.mu.Unlock()
+	if draining {
+		return
+	}
 	if e = s.policy(ctx, c.user, dst, cmd, false); e != nil {
 		_ = s.reply(c, 2, Addr{Host: "0.0.0.0"})
 		return
 	}
 	switch cmd {
 	case 1:
-		s.connectProxy(ctx, c, dst)
+		s.connectProxy(ctx, c, dst, ready)
 	case 3:
-		s.udpProxy(ctx, c)
+		s.udpProxy(ctx, c, ready)
 	default:
 		_ = s.reply(c, 7, Addr{Host: "0.0.0.0"})
 	}
 }
-func (s *Server) connectProxy(ctx context.Context, c *session, dst Addr) {
+func (s *Server) connectProxy(ctx context.Context, c *session, dst Addr, ready func()) {
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	addrs, e := s.destinations(dctx, dst)
@@ -173,7 +191,7 @@ func (s *Server) connectProxy(ctx context.Context, c *session, dst Addr) {
 	if s.reply(c, 0, a) != nil {
 		return
 	}
-	c.finishAdmission()
+	ready()
 	done := make(chan struct{})
 	go func() { defer close(done); _, _ = io.Copy(out, c); out.Close() }()
 	_, _ = io.Copy(c, out)
@@ -186,7 +204,7 @@ func (s *Server) connectProxy(ctx context.Context, c *session, dst Addr) {
 	}
 	<-done
 }
-func (s *Server) udpProxy(ctx context.Context, c *session) {
+func (s *Server) udpProxy(ctx context.Context, c *session, ready func()) {
 	pc, e := packetListen(ctx, s.cfg.Transport, "udp", ":0", true)
 	if e != nil {
 		_ = s.reply(c, 4, Addr{Host: "0.0.0.0"})
@@ -200,7 +218,7 @@ func (s *Server) udpProxy(ctx context.Context, c *session) {
 	if s.reply(c, 0, Addr{Host: "0.0.0.0", Port: n}) != nil {
 		return
 	}
-	c.finishAdmission()
+	ready()
 	var mu sync.Mutex
 	headers := map[string][]byte{}
 	order := []string{}

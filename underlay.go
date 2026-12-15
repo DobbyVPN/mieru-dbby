@@ -55,6 +55,14 @@ func (u *underlay) lockFrame(ctx context.Context, s *session, application bool) 
 	for {
 		s.mu.Lock()
 		changed := s.changed
+		if application && s.closed {
+			s.mu.Unlock()
+			return ErrClosed
+		}
+		var canceled <-chan struct{}
+		if application && !u.udp {
+			canceled = s.ctx.Done()
+		}
 		wd := earlierDeadline(s.wd, s.handshakeDeadline)
 		s.mu.Unlock()
 		var timer *time.Timer
@@ -71,6 +79,11 @@ func (u *underlay) lockFrame(ctx context.Context, s *session, application bool) 
 		case gate <- struct{}{}:
 			acquired = true
 		case <-changed:
+		case <-canceled:
+			if timer != nil {
+				timer.Stop()
+			}
+			return ErrClosed
 		case <-expiry: // Re-read the deadline: it may have been extended.
 		case <-ctx.Done():
 			if timer != nil {
@@ -222,7 +235,7 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		m.Ack = s.recv
 	}
 	m.Window = uint16(max(0, 4096-len(s.reorder)-len(s.incoming)))
-	if s.inBytes+s.outBytes >= u.recvLimit {
+	if s.inBytes >= u.recvLimit {
 		m.Window = 0
 	}
 	if m.Type == 4 {
@@ -288,6 +301,13 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		}
 		_ = u.pc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		s.mu.Lock()
+		if application && s.closed {
+			s.mu.Unlock()
+			return ErrClosed
+		}
+		if m.Type == 2 {
+			s.openSent = true
+		}
 		sentAt := s.clock()
 		if o := s.out[m.Seq]; o != nil && m.Type != 8 && m.Type != 9 {
 			o.last = sentAt
@@ -308,23 +328,6 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		}
 		return e
 	}
-	// Recheck after preparation, before committing a sequence or advancing the
-	// shared implicit cipher. Controls have their own bounded socket deadline.
-	s.mu.Lock()
-	wd = earlierDeadline(s.wd, s.handshakeDeadline)
-	if application && !wd.IsZero() && !time.Now().Before(wd) {
-		s.mu.Unlock()
-		return os.ErrDeadlineExceeded
-	}
-	if allocate {
-		seq, err := s.next(m.Type)
-		if err != nil {
-			s.mu.Unlock()
-			return err
-		}
-		m.Seq = seq.Seq
-	}
-	s.mu.Unlock()
 	if !u.sendCipher.Started {
 		a, e := mc.New(s.key[:])
 		if e != nil {
@@ -337,6 +340,33 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		}
 		u.sendCipher.Nonce = n
 	}
+	// Recheck after preparation, before committing a sequence or advancing the
+	// shared implicit cipher. Controls have their own bounded socket deadline.
+	s.mu.Lock()
+	wd = earlierDeadline(s.wd, s.handshakeDeadline)
+	if application && s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	if application && !wd.IsZero() && !time.Now().Before(wd) {
+		s.mu.Unlock()
+		return os.ErrDeadlineExceeded
+	}
+	if allocate {
+		seq, err := s.next(m.Type)
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		m.Seq = seq.Seq
+	}
+	// Commit OPEN ownership before the atomic write. Interruption can now queue
+	// a CLOSE behind this frame even while the socket write is still in flight.
+	if m.Type == 2 {
+		s.openSent = true
+	}
+	s.mu.Unlock()
+
 	v, e := u.sendCipher.Encode(m, b, pre, post, u.pattern.Polarity)
 	if e != nil {
 		return e
@@ -660,14 +690,8 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 			default:
 				return nil
 			}
-		} else {
-			select {
-			case admission <- struct{}{}:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
 		}
-		releaseAdmission := true
+		releaseAdmission := u.udp
 		defer func() {
 			if releaseAdmission {
 				<-admission
@@ -708,7 +732,9 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 		s = newSession(u, m.ID, peer, key, user)
 		s.usage = usage
 		s.proxyActive = true
-		s.admissionRelease = func() { <-admission }
+		if u.udp {
+			s.admissionRelease = func() { <-admission }
+		}
 		releaseAdmission = false
 		defer func() {
 			if !handedOff {
@@ -729,24 +755,32 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 			return e
 		}
 		u.mu.Lock()
-		if u.closed || ctx.Err() != nil || u.sessions[id] != nil {
+		u.server.mu.Lock()
+		draining := u.server.draining || u.server.closed
+		if u.closed || ctx.Err() != nil || u.sessions[id] != nil || draining {
+			u.server.mu.Unlock()
 			u.mu.Unlock()
 			s.finalize(ErrClosed)
 			return ctx.Err()
 		}
 		s.established = true
 		u.sessions[id] = s
-		u.mu.Unlock()
+		// Register workers under the same server lock that starts draining.
+		u.r.wg.Add(1)
 		if u.udp {
 			u.r.wg.Add(1)
+		}
+		u.server.mu.Unlock()
+		u.mu.Unlock()
+		if u.udp {
 			go s.run()
 		}
 		e := s.queue(3, 0, nil)
 		if e != nil {
+			u.r.wg.Done()
 			s.abort(e)
 			return e
 		}
-		u.r.wg.Add(1)
 		handedOff = true
 		go func() {
 			defer u.r.wg.Done()

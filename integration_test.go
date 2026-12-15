@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	mc "github.com/DobbyVPN/mieru-dbby/cipher"
 	"github.com/DobbyVPN/mieru-dbby/compat"
 	"github.com/DobbyVPN/mieru-dbby/internal/socks"
 	"github.com/DobbyVPN/mieru-dbby/internal/wire"
@@ -416,11 +417,36 @@ func TestMTUAndFirstWriteOverhead(t *testing.T) {
 			t.Run(fmt.Sprintf("mtu%d/mode%d", mtu, mode), func(t *testing.T) {
 				_, address := startServer(t, "udp", mode, false, mtu)
 				c := testClient(t, "udp", address, mode, false, true, "alice", "test-only", mtu)
+				opens := make(chan wire.Segment, 16)
+				hash, _ := mc.Credential("alice", "test-only", "")
+				key := mc.Derive(hash, mc.Slot(time.Now()))
+				c.cfg.Transport.PacketDialer = func(ctx context.Context, n, a string) (net.PacketConn, error) {
+					pc, err := packetDial(ctx, Transport{Dialer: c.cfg.Transport.Dialer}, n, a)
+					if err != nil {
+						return nil, err
+					}
+					return &openDatagramProbe{PacketConn: pc, key: key, opens: opens, seen: map[uint32]bool{}}, nil
+				}
 				dst := tcpDestination(t)
 				addr, _ := socks.ParseAddr(dst)
 				request, _ := socks.Request(1, addr)
 				for _, total := range []int{1023, 1024, 1025} {
 					transfer(t, c, testContext(t), dst, total-len(request))
+					want := 0
+					if mode == 0 && total <= 1024 {
+						want = total
+					}
+					select {
+					case seg := <-opens:
+						if int(seg.Meta.Length) != want || len(seg.Body) != want {
+							t.Fatalf("first write %d mode %d: OPEN payload=%d/%d want=%d", total, mode, seg.Meta.Length, len(seg.Body), want)
+						}
+						if want > 0 && !bytes.HasPrefix(seg.Body, request) {
+							t.Fatal("OPEN omitted SOCKS request")
+						}
+					case <-time.After(time.Second):
+						t.Fatal("no OPEN wire frame observed")
+					}
 				}
 				cap := wire.MaxFragment(true, mtu, mode)
 				for _, size := range []int{cap - 1, cap, cap + 1, 32769} {
@@ -429,4 +455,26 @@ func TestMTUAndFirstWriteOverhead(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Observe the encrypted wire frame actually handed to the packet socket.
+// First-write delivery alone cannot distinguish OPEN piggyback from DATA.
+type openDatagramProbe struct {
+	net.PacketConn
+	key   mc.Key
+	opens chan<- wire.Segment
+	seen  map[uint32]bool
+}
+
+func (p *openDatagramProbe) WriteTo(b []byte, a net.Addr) (int, error) {
+	auth, _ := mc.New(p.key[:])
+	seg, err := wire.OpenDatagram(auth, b, false)
+	if err != nil {
+		return 0, err
+	}
+	if seg.Meta.Type == 2 && !p.seen[seg.Meta.ID] {
+		p.seen[seg.Meta.ID] = true
+		p.opens <- seg
+	}
+	return p.PacketConn.WriteTo(b, a)
 }

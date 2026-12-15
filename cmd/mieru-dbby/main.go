@@ -236,11 +236,16 @@ func writeReady(path string, data []byte) (func(), error) {
 	published := false
 	defer func() {
 		// Windows cannot unlink a file while this handle is open.
+		owned, statErr := tmp.Stat()
 		tmp.Close()
-		if !published {
-			os.Remove(tmp.Name())
+		if !published && statErr == nil {
+			if now, err := os.Lstat(tmp.Name()); err == nil && os.SameFile(owned, now) {
+				os.Remove(tmp.Name())
+			}
 		}
 	}()
+	// On Windows Chmod only toggles the read-only attribute; access follows
+	// the directory ACL. POSIX platforms enforce owner-only mode here.
 	if e = tmp.Chmod(0600); e == nil {
 		_, e = tmp.Write(append(append([]byte(nil), data...), '\n'))
 	}
@@ -264,7 +269,9 @@ func writeReady(path string, data []byte) (func(), error) {
 			if now, err := os.Lstat(path); err == nil && os.SameFile(owned, now) {
 				os.Remove(path)
 			}
-			os.Remove(tmp.Name())
+			if nowTmp, err := os.Lstat(tmp.Name()); err == nil && os.SameFile(owned, nowTmp) {
+				os.Remove(tmp.Name())
+			}
 		})
 	}, nil
 }

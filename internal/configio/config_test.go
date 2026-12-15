@@ -96,3 +96,48 @@ func TestTOMLTableKindsAndDecimalSyntax(t *testing.T) {
 		}
 	}
 }
+
+func TestDottedAssignmentsCannotTraverseArrayTables(t *testing.T) {
+	for _, input := range []string{
+		"[[server.users]]\nname='alice'\n[server]\nusers.password='abc'\n",
+		"[[server.users]]\nname='alice'\n[server]\nusers.profile.password='abc'\n",
+	} {
+		if _, err := TOML([]byte(input)); err == nil {
+			t.Fatal("accepted array traversal", input)
+		}
+	}
+	// Headers can still select the current array element and create child tables.
+	for _, input := range []string{
+		"[[server.users]]\nname='alice'\n[server.users.profile]\nlabel='home'\n[[server.users]]\nname='bob'\n",
+		"[[server.users]]\nname='alice'\nserver.users.password='abc'\n",
+	} {
+		if _, err := TOML([]byte(input)); err != nil {
+			t.Fatal("valid array child table or dotted assignment", err)
+		}
+	}
+}
+
+func TestDecodeServerEnvelopeRejectsDottedArrayTraversal(t *testing.T) {
+	for _, dotted := range []bool{false, true} {
+		input := "[[server.users]]\nname='alice'\npassword='abc'\n[server]\nports=[{port=8964,network='tcp'}]\n"
+		if dotted {
+			input = "[[server.users]]\nname='alice'\n[server]\nusers.password='abc'\nports=[{port=8964,network='tcp'}]\n"
+		}
+		var doc struct {
+			Server model.ServerConfig `json:"server"`
+		}
+		err := Decode(strings.NewReader(input), "toml", &doc)
+		if dotted {
+			if err == nil {
+				t.Fatal("conflicting array assignment reached server configuration")
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = model.ValidateServer(&doc.Server); err != nil {
+				t.Fatal("valid server envelope", err)
+			}
+		}
+	}
+}

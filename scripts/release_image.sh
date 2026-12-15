@@ -38,10 +38,14 @@ check_exact_tag() {
   return 1
 }
 verify_remote() {
-  local ref="$1" digest="$2"
+  local ref="$1" digest="$2" actual
   skopeo inspect --raw "$ref" > "$RELEASE_STATE_DIR/published-index.json" || return 1
   verify_index "$RELEASE_STATE_DIR/published-index.json" || return 1
-  test "$(skopeo manifest-digest "$RELEASE_STATE_DIR/published-index.json")" = "$digest" || return 1
+  actual="$(skopeo manifest-digest "$RELEASE_STATE_DIR/published-index.json")" || return 1
+  if [[ -z "$digest" || "$actual" != "$digest" ]]; then
+    printf 'Published image digest differs: %s; expected %s, observed %s\n' "$ref" "$digest" "$actual" >&2
+    return 1
+  fi
 }
 # Only this workflow's publish job is given package write permission. GitHub's
 # repository-wide workflow concurrency group serializes its runners; flock also

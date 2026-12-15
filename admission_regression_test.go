@@ -40,53 +40,44 @@ func TestImpossiblePayloadReservations(t *testing.T) {
 }
 
 func TestTCPAuthenticationDeadlineDuringAdmission(t *testing.T) {
-	for _, blocked := range []string{"payload", "backlog"} {
-		t.Run(blocked, func(t *testing.T) {
-			server, err := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{{Name: "alice", Password: "test-only"}}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer server.Close()
-			a, b := net.Pipe()
-			defer b.Close()
-			u := makeUnderlay(context.Background(), server.r, trafficpattern.Pattern{}, 1400, 4<<20, false)
-			u.conn, u.peer, u.server = a, a.RemoteAddr(), server
-			u.authDeadline = time.Now().Add(150 * time.Millisecond)
-			if blocked == "payload" {
-				server.r.reserve(int(server.r.maxBytes))
-				defer server.r.release(int(server.r.maxBytes))
-			} else {
-				u.admission = make(chan struct{}, 1)
-				u.admission <- struct{}{}
-			}
-			go u.run()
-			defer func() { u.stop(); <-u.done }()
-			hash, _ := mc.Credential("alice", "test-only", "")
-			key := mc.Derive(hash, mc.Slot(time.Now()))
-			aead, _ := mc.New(key[:])
-			stream := wire.Stream{AEAD: aead}
-			frame, err := stream.Encode(wire.Metadata{Type: 2, ID: 1, Length: 1, Timestamp: uint32(time.Now().Unix() / 60)}, []byte{5}, nil, nil, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			b.SetWriteDeadline(time.Now().Add(time.Second))
-			if _, err = b.Write(frame); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-u.done:
-			case <-time.After(time.Second):
-				t.Fatal("admission outlived authentication deadline")
-			}
-			server.r.discardAll()
-			if server.r.sessions.Load() != 0 || server.usage["alice"].active != 0 {
-				t.Fatal("admission leaked permit")
-			}
-		})
+	server, err := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{{Name: "alice", Password: "test-only"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	a, b := net.Pipe()
+	defer b.Close()
+	u := makeUnderlay(context.Background(), server.r, trafficpattern.Pattern{}, 1400, 4<<20, false)
+	u.conn, u.peer, u.server = a, a.RemoteAddr(), server
+	u.authDeadline = time.Now().Add(150 * time.Millisecond)
+	server.r.reserve(int(server.r.maxBytes))
+	defer server.r.release(int(server.r.maxBytes))
+	go u.run()
+	defer func() { u.stop(); <-u.done }()
+	hash, _ := mc.Credential("alice", "test-only", "")
+	key := mc.Derive(hash, mc.Slot(time.Now()))
+	aead, _ := mc.New(key[:])
+	stream := wire.Stream{AEAD: aead}
+	frame, err := stream.Encode(wire.Metadata{Type: 2, ID: 1, Length: 1, Timestamp: uint32(time.Now().Unix() / 60)}, []byte{5}, nil, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err = b.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-u.done:
+	case <-time.After(time.Second):
+		t.Fatal("admission outlived authentication deadline")
+	}
+	server.r.discardAll()
+	if server.r.sessions.Load() != 0 || server.usage["alice"].active != 0 {
+		t.Fatal("admission leaked permit")
 	}
 }
 
-func TestTCPAdmissionBackpressureAndRefusal(t *testing.T) {
+func TestTCPRefusalDoesNotWaitForProxyBacklog(t *testing.T) {
 	server, err := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{{Name: "alice", Password: "test-only"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -99,17 +90,12 @@ func TestTCPAdmissionBackpressureAndRefusal(t *testing.T) {
 	defer u.stop()
 	u.admission = make(chan struct{}, 1)
 	u.admission <- struct{}{}
-	server.r.maxSessions = 0 // once the backlog clears, explicitly refuse session capacity
+	server.r.maxSessions = 0 // refuse capacity while a proxy owns the backlog
 	done := make(chan error, 1)
 	go func() {
 		done <- u.dispatch(wire.Segment{Meta: wire.Metadata{Type: 2, ID: 1}}, u.peer, mc.Key{}, server.registry.users[0].user)
 	}()
-	select {
-	case err := <-done:
-		t.Fatal("full TCP backlog did not block", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	<-u.admission
+
 	aead, _ := mc.New(make([]byte, 32))
 	stream := wire.Stream{AEAD: aead}
 	b.SetReadDeadline(time.Now().Add(time.Second))
@@ -120,8 +106,8 @@ func TestTCPAdmissionBackpressureAndRefusal(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if len(u.sessions) != 0 || server.r.sessions.Load() != 0 || len(u.admission) != 0 {
-		t.Fatal("refusal retained admission")
+	if len(u.sessions) != 0 || server.r.sessions.Load() != 0 || len(u.admission) != 1 {
+		t.Fatal("refusal consumed proxy backlog ownership")
 	}
 }
 
@@ -511,5 +497,40 @@ func TestTCPIdleTimeoutRearmsRemainingDuration(t *testing.T) {
 	u.last = time.Now().Add(-61 * time.Second)
 	if _, err := (timeoutReader{u}).Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) || !conn.rearmed.IsZero() {
 		t.Fatal("expired idle underlay rearmed", err)
+	}
+}
+
+func TestDiscoveryRetriesSuccessfulStaleGeneration(t *testing.T) {
+	for _, changedPassword := range []bool{false, true} {
+		t.Run(itoa(boolInt(changedPassword)), func(t *testing.T) {
+			old := User{Name: "alice", Password: "old-test"}
+			server, err := NewServer(ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{old}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			hash, _ := mc.Credential(old.Name, old.Password, "")
+			key := mc.Derive(hash, mc.Slot(time.Now()))
+			aead, _ := mc.New(key[:])
+			nonce, _ := mc.Fresh(old.Name, nil)
+			fresh := old
+			fresh.AllowLoopbackIP = true
+			if changedPassword {
+				fresh.Password = "new-test"
+			}
+			ctx := &reloadDuringDiscovery{Context: context.Background(), reload: func() {
+				if err := server.SetUsers([]User{fresh}); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			_, got, user, err := server.discoverContext(ctx, nonce[:], aead.Seal(nil, nonce[:], make([]byte, 32), nil))
+			if changedPassword {
+				if err == nil {
+					t.Fatal("removed stale credential authenticated", user)
+				}
+			} else if err != nil || got != key || !user.AllowLoopbackIP {
+				t.Fatal("successful stale trial bypassed fresh generation", user, err)
+			}
+		})
 	}
 }

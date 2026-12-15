@@ -37,21 +37,24 @@ func TestUDPReorderProtectsGapAtMinimumCapacity(t *testing.T) {
 		}
 	}
 	s.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	got := make([]byte, 24*size)
+	prefix := int(s.recv)
+	got := make([]byte, prefix*size)
 	if _, err := io.ReadFull(s, got); err != nil {
 		t.Fatal("gap never became readable", err)
 	}
-	for seq := 0; seq < 24; seq++ {
+	for seq := 0; seq < prefix; seq++ {
 		if !bytes.Equal(got[seq*size:(seq+1)*size], fragment(uint32(seq)).Body) {
 			t.Fatalf("fragment %d corrupted", seq)
 		}
 	}
-	// The deferred future fragment must be admitted on retransmission.
-	if err := s.receive(fragment(24)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(s, got[:size]); err != nil || !bytes.Equal(got[:size], fragment(24).Body) {
-		t.Fatal("future retry lost", err)
+	// Every deferred future fragment must be admitted on retransmission.
+	for seq := prefix; seq <= 24; seq++ {
+		if err := s.receive(fragment(uint32(seq))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(s, got[:size]); err != nil || !bytes.Equal(got[:size], fragment(uint32(seq)).Body) {
+			t.Fatal("future retry lost", seq, err)
+		}
 	}
 	if s.u.r.bytes.Load() != 0 {
 		t.Fatal("buffer ownership leaked")
@@ -458,21 +461,20 @@ func TestProductionAdmissionBacklogOwnsPendingProxySetup(t *testing.T) {
 			} else {
 				select {
 				case err := <-done:
-					t.Fatal("TCP open bypassed pending proxy backlog", err)
-				case <-time.After(30 * time.Millisecond):
-				}
-			}
-			unblock()
-			if !udp {
-				select {
-				case err := <-done:
 					if err != nil {
 						t.Fatal(err)
 					}
 				case <-time.After(time.Second):
-					t.Fatal("TCP backlog did not resume")
+					t.Fatal("TCP reader stalled at OPEN")
 				}
-			} else {
+				select {
+				case <-entered:
+					t.Fatal("TCP proxy bypassed setup backlog")
+				case <-time.After(30 * time.Millisecond):
+				}
+			}
+			unblock()
+			if udp {
 				hardeningWait(t, func() bool { return len(u.admission) == 0 })
 				if err = open(2); err != nil {
 					t.Fatal(err)

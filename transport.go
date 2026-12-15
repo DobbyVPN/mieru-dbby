@@ -172,6 +172,7 @@ func packetDial(ctx context.Context, t Transport, n, a string) (net.PacketConn, 
 type resources struct {
 	budgetMu     sync.Mutex
 	budgetChange chan struct{}
+	speculative  int64
 	all          sync.Map
 	bytes        atomic.Int64
 	sessions     atomic.Int64
@@ -199,16 +200,40 @@ func newResources(l Limits, server bool) *resources {
 	}
 	return &resources{budgetChange: make(chan struct{}), maxBytes: budget, maxSessions: maxS, tcp: replay.New(cap), udp: replay.New(cap)}
 }
-func (r *resources) reserve(n int) bool {
-	for {
-		v := r.bytes.Load()
-		if n < 0 || v+int64(n) > r.maxBytes {
-			return false
-		}
-		if r.bytes.CompareAndSwap(v, v+int64(n)) {
-			return true
-		}
+
+// Speculative ownership (UDP sends and future receives) shares at most half
+// the aggregate budget. The remaining half lets contiguous input make progress.
+func (r *resources) reserve(n int) bool            { return r.reservePayload(n, false) }
+func (r *resources) reserveSpeculative(n int) bool { return r.reservePayload(n, true) }
+func (r *resources) reservePayload(n int, speculative bool) bool {
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	if n < 0 || r.bytes.Load()+int64(n) > r.maxBytes || speculative && r.speculative+int64(n) > r.maxBytes/2 {
+		return false
 	}
+	r.bytes.Add(int64(n))
+	if speculative {
+		r.speculative += int64(n)
+	}
+	return true
+}
+func (r *resources) releaseSpeculative(n int) {
+	r.budgetMu.Lock()
+	r.speculative -= int64(n)
+	r.budgetMu.Unlock()
+	r.release(n)
+}
+
+// promote preserves total ownership when a future fragment becomes contiguous.
+func (r *resources) promote(n int) {
+	if n == 0 {
+		return
+	}
+	r.budgetMu.Lock()
+	r.speculative -= int64(n)
+	close(r.budgetChange)
+	r.budgetChange = make(chan struct{})
+	r.budgetMu.Unlock()
 }
 func (r *resources) payloadChanged() <-chan struct{} {
 	r.budgetMu.Lock()
