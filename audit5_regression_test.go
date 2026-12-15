@@ -79,6 +79,22 @@ func (p *abortRacePacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 }
 
+func expireUDPReceive(t *testing.T, s *session) {
+	t.Helper()
+	// Peer retransmissions can refresh lastRecv before output observes the
+	// injected timeout. Keep expiring it until the scheduler owns the abort.
+	hardeningWait(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.aborting {
+			return true
+		}
+		s.lastRecv = s.clock().Add(-time.Minute)
+		s.signal()
+		return false
+	})
+}
+
 func TestUDPAbortResponsePreservesReceiveGapError(t *testing.T) {
 	_, address := startServer(t, "udp", 0, false)
 	destination := tcpDestination(t)
@@ -112,10 +128,7 @@ func TestUDPAbortResponsePreservesReceiveGapError(t *testing.T) {
 		defer s.mu.Unlock()
 		return s.recv == 3 && s.futureBytes > 0 && s.inBytes+missing == len(body) && len(s.pending) == 0 && len(s.out) == 0
 	})
-	s.mu.Lock()
-	s.lastRecv = s.clock().Add(-time.Minute)
-	s.signal()
-	s.mu.Unlock()
+	expireUDPReceive(t, s)
 	select {
 	case <-pc.entered:
 	case <-time.After(time.Second):

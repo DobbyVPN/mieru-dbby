@@ -164,10 +164,14 @@ func (s *session) Read(b []byte) (int, error) {
 			s.mu.Unlock()
 			return n, nil
 		}
-		// Abort may still be waiting for its terminal frame. Drain the readable
-		// tail, then wait for finalization before exposing the owned result.
-		if s.closed || s.closing && !s.aborting {
+		// Abort retains the readable tail until finalization unless local close
+		// or interruption has explicitly relinquished receive ownership.
+		if s.closed || s.closing && (!s.aborting || s.discarding) {
 			e := s.err
+			if !s.closed && s.aborting && s.discarding {
+				// Release the reader without changing abort's captured result.
+				e = ErrClosed
+			}
 			if e == nil {
 				e = io.EOF
 				if !s.closed {
