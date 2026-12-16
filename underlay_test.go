@@ -3,16 +3,15 @@ package mierudbby
 import (
 	"context"
 	"errors"
+	mc "github.com/DobbyVPN/mieru-dbby/cipher"
+	"github.com/DobbyVPN/mieru-dbby/internal/socks"
+	"github.com/DobbyVPN/mieru-dbby/internal/wire"
+	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 	"net"
 	"os"
 	"sync"
 	"testing"
 	"time"
-
-	mc "github.com/DobbyVPN/mieru-dbby/cipher"
-	"github.com/DobbyVPN/mieru-dbby/internal/socks"
-	"github.com/DobbyVPN/mieru-dbby/internal/wire"
-	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 )
 
 // Drop standalone ACKs in both directions so an orphan-session response cannot

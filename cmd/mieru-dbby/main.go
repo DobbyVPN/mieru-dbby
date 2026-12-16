@@ -47,7 +47,6 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (runErr erro
 	fs := flag.NewFlagSet("mieru-dbby", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	config := fs.String("config", "", "native configuration path")
-	format := fs.String("format", "", "json or toml (default: extension)")
 	readyFile := fs.String("socks-ready-file", "", "client readiness JSON file")
 	shutdown := fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown deadline")
 	usageShown, started := false, false
@@ -89,12 +88,6 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (runErr erro
 		fs.Usage()
 		return errors.New("invalid command arguments")
 	}
-	if *format == "" {
-		*format = strings.TrimPrefix(strings.ToLower(filepath.Ext(*config)), ".")
-	}
-	if *format != "json" && *format != "toml" {
-		return errors.New("configuration extension must be .json or .toml, or supply -format")
-	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -116,7 +109,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (runErr erro
 			Client mieru.ClientConfig `json:"client"`
 			Socks  localsocks.Options `json:"socks"`
 		}
-		if e = configio.Decode(f, *format, &doc); e != nil {
+		if e = configio.Decode(f, "json", &doc); e != nil {
 			return e
 		}
 		if doc.Client.UnsafeLegacyUDP {
@@ -166,7 +159,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (runErr erro
 		var doc struct {
 			Server mieru.ServerConfig `json:"server"`
 		}
-		if e = configio.Decode(f, *format, &doc); e != nil {
+		if e = configio.Decode(f, "json", &doc); e != nil {
 			return e
 		}
 		if doc.Server.UnsafeLegacyUDP {
@@ -226,63 +219,34 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (runErr erro
 	}
 }
 
-// A same-directory hard link publishes a complete inode with atomic no-replace
-// semantics. Keep the temporary link until cleanup to preserve inode identity.
 func writeReady(path string, data []byte) (func(), error) {
-	return writeReadyLink(path, data, os.Link)
-}
-
-func writeReadyLink(path string, data []byte, link func(string, string) error) (func(), error) {
 	tmp, e := os.CreateTemp(filepath.Dir(path), ".mieru-ready-*")
 	if e != nil {
 		return nil, e
 	}
-	published := false
+	name := tmp.Name()
+	cleanupTmp := true
 	defer func() {
-		// Windows cannot unlink a file while this handle is open.
-		owned, statErr := tmp.Stat()
 		tmp.Close()
-		if !published && statErr == nil {
-			if now, err := os.Lstat(tmp.Name()); err == nil && os.SameFile(owned, now) {
-				os.Remove(tmp.Name())
-			}
+		if cleanupTmp {
+			os.Remove(name)
 		}
 	}()
-	// On Windows Chmod only toggles the read-only attribute; access follows
-	// the directory ACL. POSIX platforms enforce owner-only mode here.
 	if e = tmp.Chmod(0600); e == nil {
 		_, e = tmp.Write(append(append([]byte(nil), data...), '\n'))
 	}
 	if e == nil {
-		e = tmp.Sync()
+		e = tmp.Close()
 	}
 	if e != nil {
 		return nil, e
 	}
-	owned, e := tmp.Stat()
-	if e != nil {
+	if e = os.Rename(name, path); e != nil {
 		return nil, e
 	}
-	if e = link(tmp.Name(), path); e != nil {
-		return nil, e
-	}
-	dst, e := os.Lstat(path)
-	if e != nil {
-		return nil, e
-	}
-	if !os.SameFile(owned, dst) {
-		return nil, errors.New("readiness publication changed file identity")
-	}
-	published = true
+	cleanupTmp = false
 	var once sync.Once
 	return func() {
-		once.Do(func() {
-			if now, err := os.Lstat(path); err == nil && os.SameFile(owned, now) {
-				os.Remove(path)
-			}
-			if nowTmp, err := os.Lstat(tmp.Name()); err == nil && os.SameFile(owned, nowTmp) {
-				os.Remove(tmp.Name())
-			}
-		})
+		once.Do(func() { os.Remove(path) })
 	}, nil
 }

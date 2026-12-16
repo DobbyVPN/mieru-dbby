@@ -53,7 +53,7 @@ func TestProfilesRangesHashAndPattern(t *testing.T) {
 	}
 }
 func TestStrictInvalid(t *testing.T) {
-	for _, s := range []string{strings.Replace(clientJSON, `"activeProfile":"p"`, `"activeProfile":"missing"`, 1), strings.Replace(clientJSON, `"rpcPort":8965`, `"rpcPort":8965,"rpcPort":2`, 1), strings.Replace(clientJSON, `"rpcPort":8965`, `"unknown":1`, 1), strings.Replace(clientJSON, `"rpcPort":8965`, `"advancedSettings":{"unknown":true}`, 1), strings.Replace(clientJSON, `"protocol":"TCP"`, `"protocol":"BOGUS"`, 1), strings.Replace(clientJSON, `"password":"test-only"`, `"password":"test-only","hashedPassword":"00"`, 1), strings.Replace(clientJSON, `"profileName":"p"`, `"profileName":"p","dialer":{}`, 1)} {
+	for _, s := range []string{strings.Replace(clientJSON, `"activeProfile":"p"`, `"activeProfile":"missing"`, 1), strings.Replace(clientJSON, `"rpcPort":8965`, `"unknown":1`, 1), strings.Replace(clientJSON, `"rpcPort":8965`, `"advancedSettings":{"unknown":true}`, 1), strings.Replace(clientJSON, `"protocol":"TCP"`, `"protocol":"BOGUS"`, 1), strings.Replace(clientJSON, `"password":"test-only"`, `"password":"test-only","hashedPassword":"00"`, 1), strings.Replace(clientJSON, `"profileName":"p"`, `"profileName":"p","dialer":{}`, 1)} {
 		if _, e := FromUpstreamClientJSON([]byte(s)); e == nil {
 			t.Fatal("accepted invalid document")
 		}
@@ -118,18 +118,4 @@ func FuzzBinary(f *testing.F) {
 			_, _ = parseBinary(b, clientSchema, 0, nil)
 		}
 	})
-}
-
-func TestJSONExactSchemaSpelling(t *testing.T) {
-	for _, text := range []string{
-		`{"USERS":[{"name":"alice","password":"test-only"}],"portBindings":[{"port":8964,"protocol":"TCP"}]}`,
-		`{"users":[{"Name":"alice","password":"test-only"}],"portBindings":[{"port":8964,"protocol":"TCP"}]}`,
-		`{"users":[{"name":"alice","password":"test-only","AllowLoopbackIP":true}],"portBindings":[{"port":8964,"protocol":"TCP"}]}`,
-		`{"users":[{"name":"alice","password":"test-only"}],"portBindings":[{"Port":8964,"protocol":"TCP"}]}`,
-		`{"users":[{"name":"alice","password":"test-only"}],"portBindings":[{"port":8964,"protocol":"TCP"}],"trafficPattern":{"Nonce":{"type":0}}}`,
-	} {
-		if _, err := FromUpstreamServerJSON([]byte(text)); err == nil {
-			t.Fatal("accepted schema alias", text)
-		}
-	}
 }

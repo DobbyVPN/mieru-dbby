@@ -11,14 +11,14 @@ TCP uses an independent implicit XChaCha20-Poly1305 nonce counter in each direct
 The live allocator shares its counter across every user, direction and slot key in one `Client` or `Server`. Any one key therefore receives a subset of at most 2^64 allocated datagrams (at most 2^65 AEAD operations); carry-rejected inputs reduce that maximum. This instance bound also bounds each key without retaining per-key maps. The uniqueness argument is the permutation plus disjoint metadata/payload pairs, rather than a birthday estimate within one allocator. This is an allocation bound, not an independently certified cryptographic usage limit for the Feistel construction. Slot rollover does not reset the counter. Fixture-only `cipher.Allocator` limits do not govern live traffic. Independent instances using the same key retain the collision limitation above.
 
 
-`UnsafeLegacyUDP` (JSON/TOML: `unsafeLegacyUDP`) deliberately restores the nonce reuse tracked by [enfein/mieru#338](https://github.com/enfein/mieru/issues/338), for compatibility testing only. It defaults to false. Both endpoints must select the same mode; there is no negotiation, probing, or fallback. Imports never enable this switch. Safe/legacy mismatch can authenticate control metadata while dropping every nonempty payload. Payload-free controls, SOCKS success, and provisional CONNECT success do not establish end-to-end interoperation.
+`UnsafeLegacyUDP` (JSON: `unsafeLegacyUDP`) deliberately restores the nonce reuse tracked by [enfein/mieru#338](https://github.com/enfein/mieru/issues/338), for compatibility testing only. It defaults to false. Both endpoints must select the same mode; there is no negotiation, probing, or fallback. Imports never enable this switch. Safe/legacy mismatch can authenticate control metadata while dropping every nonempty payload. Payload-free controls, SOCKS success, and provisional CONNECT success do not establish end-to-end interoperation.
 
 Build with Go 1.26 or newer and start two local processes:
 
 ```sh
 CGO_ENABLED=0 go build -o mieru-dbby ./cmd/mieru-dbby
-./mieru-dbby server -config examples/server.toml
-./mieru-dbby client -config examples/client.toml --socks-ready-file ./client-ready.json
+./mieru-dbby server -config examples/server.json
+./mieru-dbby client -config examples/client.json --socks-ready-file ./client-ready.json
 # Equivalent JSON files: examples/server.json and examples/client.json.
 # Flags before the role also work:
 ./mieru-dbby -config examples/client.json client
@@ -176,9 +176,8 @@ All socket creation goes through the selected `Transport` hooks; nil hooks use `
 
 `ListenPacket(ctx)` returns a packet-over-stream association. `ListenPacketWithOptions(ctx, mieru.PacketOptions{AllowDomainAddresses:true})` additionally accepts typed domain-form source addresses (`mieru.Addr` implements `net.Addr`). `WriteTo` supports IPv4, IPv6, and domain destinations. Empty payloads return zero with no error. A short read buffer consumes one entire packet and returns `io.ErrShortBuffer`. Headers and framing must fit 65,535 bytes together. A deadline error before any frame bytes are accepted can be retried after resetting the deadline. An interrupted partial frame closes that association, so a retry cannot reinterpret the remaining bytes as a new frame.
 
-Native loaders accept the configuration object itself; CLI files use the `client`/`socks` or `server` envelope shown in [examples](examples/). Durations are Go duration strings such as `"10s"`. Unknown fields, duplicate JSON keys, duplicate/conflicting TOML definitions, invalid enums, and invalid credentials are errors. Traffic-pattern scalar pointers preserve unset versus explicit zero/false. Every unset pattern field is generated even without an explicit pattern; seed zero is deterministic.
+Native loaders accept the configuration object itself; CLI files use the `client`/`socks` or `server` envelope shown in [examples](examples/). Durations are Go duration strings such as `"10s"`. Unknown fields, invalid enums, and invalid credentials are errors. Traffic-pattern scalar pointers preserve unset versus explicit zero/false. Every unset pattern field is generated even without an explicit pattern; seed zero is deterministic.
 
-The dependency-free TOML parser supports tables, arrays of tables, quoted/literal strings, decimal integers, booleans, single-line arrays and inline tables, dotted/quoted keys, and comments. Multiline strings/arrays, floats, dates, numeric separators and nondecimal integers are explicitly unsupported. It supports the complete native configuration model and supplied examples. Files are limited to 1 MiB and JSON nesting to 32. Native exporters are not provided.
 
 Compatibility imports use only the standard library and plain model types:
 
@@ -238,12 +237,6 @@ No stock binary, reference implementation, or external network was accessed in t
 
 | Metric | Measurement |
 |---|---|
-| Tracked files | 89 |
-| Production Go files | 26 |
-| Go test files | 37 |
-| Python release-policy tests | 16 |
-| Go source lines (excluding tests and vendor) | 7712 |
-| Top-level tests | 172 |
 | Binary size | 6,384,123 bytes (6.09 MiB) |
 | Idle RSS | **not measured** |
 | RSS at stated concurrency | **not measured** |

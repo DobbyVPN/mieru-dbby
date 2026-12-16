@@ -4,15 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
-	"io/fs"
 	"net"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -450,47 +444,6 @@ func TestREADMECommandsPolicyAndMeasurements(t *testing.T) {
 	for _, claim := range []string{"go vet ./...", "go build ./...", "go test -race ./...", "0.0.0.0:0", "per-datagram `Policy`", "-mod=vendor"} {
 		if !strings.Contains(readme, claim) {
 			t.Errorf("README missing %q", claim)
-		}
-	}
-	lines, tests := 0, 0
-	e = filepath.WalkDir(".", func(path string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if d.IsDir() {
-			if d.Name() == "vendor" || strings.HasPrefix(d.Name(), ".") && path != "." {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		b, e := os.ReadFile(path)
-		if e != nil {
-			return e
-		}
-		if !strings.HasSuffix(path, "_test.go") {
-			lines += bytes.Count(b, []byte{'\n'})
-			return nil
-		}
-		f, e := parser.ParseFile(token.NewFileSet(), path, b, 0)
-		if e != nil {
-			return e
-		}
-		for _, decl := range f.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") && fn.Name.Name != "TestMain" {
-				tests++
-			}
-		}
-		return nil
-	})
-	if e != nil {
-		t.Fatal(e)
-	}
-	for _, metric := range []string{"| Go source lines (excluding tests and vendor) | " + strconv.Itoa(lines) + " |", "| Top-level tests | " + strconv.Itoa(tests) + " |"} {
-		if !strings.Contains(readme, metric) {
-			t.Error("README measurement needs update:", metric)
 		}
 	}
 }

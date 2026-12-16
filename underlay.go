@@ -53,18 +53,22 @@ func (u *underlay) lockFrame(ctx context.Context, s *session, application bool) 
 	}
 	gate := u.writeMu.channel()
 	for {
-		s.mu.Lock()
-		changed := s.changed
-		if application && s.closed {
-			s.mu.Unlock()
-			return ErrClosed
-		}
+		var changed <-chan struct{}
 		var canceled <-chan struct{}
-		if application && !u.udp {
-			canceled = s.ctx.Done()
+		var wd time.Time
+		if s != nil {
+			s.mu.Lock()
+			changed = s.changed
+			if application && s.closed {
+				s.mu.Unlock()
+				return ErrClosed
+			}
+			if application && !u.udp {
+				canceled = s.ctx.Done()
+			}
+			wd = earlierDeadline(s.wd, s.handshakeDeadline)
+			s.mu.Unlock()
 		}
-		wd := earlierDeadline(s.wd, s.handshakeDeadline)
-		s.mu.Unlock()
 		var timer *time.Timer
 		var expiry <-chan time.Time
 		if application && !u.udp && !wd.IsZero() {
@@ -113,6 +117,7 @@ type underlay struct {
 	peer                     net.Addr
 	udp, legacy              bool
 	key                      mc.Key
+	aead                     cipher.AEAD
 	user                     User
 	mtu, recvLimit           int
 	pattern                  trafficpattern.Pattern
@@ -213,7 +218,15 @@ func (u *underlay) sendNew(s *session, m wire.Metadata, b []byte) error {
 	return u.sendFrame(s, m, b, true)
 }
 func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate bool) error {
-	application := m.Type == 2 || m.Type == 6 || m.Type == 7 || m.Type >= 10
+	return u.sendRaw(s, s.peer, s.key, s.aead, s.user, m, b, allocate)
+}
+
+func (u *underlay) sendControl(peer net.Addr, key mc.Key, aead cipher.AEAD, user User, m wire.Metadata) error {
+	return u.sendRaw(nil, peer, key, aead, user, m, nil, false)
+}
+
+func (u *underlay) sendRaw(s *session, peer net.Addr, key mc.Key, aead cipher.AEAD, user User, m wire.Metadata, b []byte, allocate bool) error {
+	application := s != nil && (m.Type == 2 || m.Type == 6 || m.Type == 7 || m.Type >= 10)
 	ctx := u.ctx
 	if !application {
 		var cancel context.CancelFunc
@@ -230,26 +243,29 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 	u.mu.Lock()
 	u.last = time.Now()
 	u.mu.Unlock()
-	s.mu.Lock()
-	if s.closed && m.Type != 4 && m.Type != 5 {
+	var wd time.Time
+	if s != nil {
+		s.mu.Lock()
+		if s.closed && m.Type != 4 && m.Type != 5 {
+			s.mu.Unlock()
+			return ErrClosed
+		}
+		m.Ack = 0
+		if u.udp {
+			m.Ack = s.recv
+		}
+		m.Window = uint16(max(0, 4096-len(s.reorder)-len(s.incoming)))
+		if s.inBytes >= u.recvLimit {
+			m.Window = 0
+		}
+		if m.Type == 4 {
+			s.closeAttempted = true
+		}
+		wd = earlierDeadline(s.wd, s.handshakeDeadline)
 		s.mu.Unlock()
-		return ErrClosed
-	}
-	m.Ack = 0
-	if u.udp {
-		m.Ack = s.recv
-	}
-	m.Window = uint16(max(0, 4096-len(s.reorder)-len(s.incoming)))
-	if s.inBytes >= u.recvLimit {
-		m.Window = 0
-	}
-	if m.Type == 4 {
-		s.closeAttempted = true
-	}
-	wd := earlierDeadline(s.wd, s.handshakeDeadline)
-	s.mu.Unlock()
-	if !u.udp && application && !wd.IsZero() && !time.Now().Before(wd) {
-		return os.ErrDeadlineExceeded
+		if !u.udp && application && !wd.IsZero() && !time.Now().Before(wd) {
+			return os.ErrDeadlineExceeded
+		}
 	}
 	m.Timestamp = uint32(u.clock().Unix() / 60)
 	m.Length = uint16(len(b))
@@ -271,33 +287,39 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 	if m.Control() {
 		preCap = 0
 	}
-	pre, e := u.pattern.Pad(preCap, false, u.udp, s.user.Name, len(b))
+	pre, e := u.pattern.Pad(preCap, false, u.udp, user.Name, len(b))
 	if e != nil {
 		return e
 	}
 	if u.udp {
 		postCap = min(postCap, max(0, u.mtu-int(m.Length)-88-len(pre)))
 	}
-	post, e := u.pattern.Pad(postCap, m.Control(), u.udp, s.user.Name, len(b))
+	post, e := u.pattern.Pad(postCap, m.Control(), u.udp, user.Name, len(b))
 	if e != nil {
 		return e
 	}
 	m.Prefix = byte(len(pre))
 	m.Suffix = byte(len(post))
+	if aead == nil {
+		aead, e = mc.New(key[:])
+		if e != nil {
+			return e
+		}
+	}
 	if u.udp {
 		rw := u.nonceRewrite
 		if u.server != nil {
-			rw = s.nonceRewrite
+			if s != nil {
+				rw = s.nonceRewrite
+			} else {
+				rw = u.pattern.NonceRewriter()
+			}
 		}
-		n, e := u.r.nonces.Next(s.user.Name, rw)
+		n, e := u.r.nonces.Next(user.Name, rw)
 		if e != nil {
 			return e
 		}
-		a, e := mc.New(s.key[:])
-		if e != nil {
-			return e
-		}
-		v, e := wire.Datagram(a, n, m, b, pre, post, u.legacy, u.pattern.Polarity)
+		v, e := wire.Datagram(aead, n, m, b, pre, post, u.legacy, u.pattern.Polarity)
 		if e != nil {
 			return e
 		}
@@ -305,45 +327,44 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 			return wire.ErrProtocol
 		}
 		_ = u.pc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		s.mu.Lock()
-		if application && s.closed {
+		if s != nil {
+			s.mu.Lock()
+			if application && s.closed {
+				s.mu.Unlock()
+				return ErrClosed
+			}
+			sentAt := s.clock()
+			if o := s.out[m.Seq]; o != nil && m.Type != 8 && m.Type != 9 {
+				o.last = sentAt
+			}
+			s.heartbeat = sentAt.Add(s.idleInterval)
+			if m.Type == 4 {
+				s.closeSent = true
+			}
+			if m.Type == 2 {
+				s.openInFlight = true
+			}
 			s.mu.Unlock()
-			return ErrClosed
 		}
-		sentAt := s.clock()
-		if o := s.out[m.Seq]; o != nil && m.Type != 8 && m.Type != 9 {
-			o.last = sentAt
-		}
-		s.heartbeat = sentAt.Add(s.idleInterval)
-		// Publish close before WriteTo: a fast response can race its return.
-		if m.Type == 4 {
-			s.closeSent = true
-		}
-		if m.Type == 2 {
-			s.openInFlight = true
-		}
-		s.mu.Unlock()
-		nbytes, e := u.pc.WriteTo(v, s.peer)
+		nbytes, e := u.pc.WriteTo(v, peer)
 		u.sentBytes.Add(uint64(nbytes))
 		if e == nil && nbytes != len(v) {
 			e = io.ErrShortWrite
 		}
-		if e == nil {
-			s.controlSent(m.Type)
-		} else if m.Type == 2 {
-			s.mu.Lock()
-			s.openInFlight = false
-			s.mu.Unlock()
+		if s != nil {
+			if e == nil {
+				s.controlSent(m.Type)
+			} else if m.Type == 2 {
+				s.mu.Lock()
+				s.openInFlight = false
+				s.mu.Unlock()
+			}
 		}
 		return e
 	}
 	if !u.sendCipher.Started {
-		a, e := mc.New(s.key[:])
-		if e != nil {
-			return e
-		}
-		u.sendCipher.AEAD = a
-		n, e := mc.Fresh(s.user.Name, u.pattern.Rewrite)
+		u.sendCipher.AEAD = aead
+		n, e := mc.Fresh(user.Name, u.pattern.Rewrite)
 		if e != nil {
 			return e
 		}
@@ -351,25 +372,27 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 	}
 	// Recheck after preparation, before committing a sequence or advancing the
 	// shared implicit cipher. Controls have their own bounded socket deadline.
-	s.mu.Lock()
-	wd = earlierDeadline(s.wd, s.handshakeDeadline)
-	if application && s.closed {
-		s.mu.Unlock()
-		return ErrClosed
-	}
-	if application && !wd.IsZero() && !time.Now().Before(wd) {
-		s.mu.Unlock()
-		return os.ErrDeadlineExceeded
-	}
-	if allocate {
-		seq, err := s.next(m.Type)
-		if err != nil {
+	if s != nil {
+		s.mu.Lock()
+		wd = earlierDeadline(s.wd, s.handshakeDeadline)
+		if application && s.closed {
 			s.mu.Unlock()
-			return err
+			return ErrClosed
 		}
-		m.Seq = seq.Seq
+		if application && !wd.IsZero() && !time.Now().Before(wd) {
+			s.mu.Unlock()
+			return os.ErrDeadlineExceeded
+		}
+		if allocate {
+			seq, err := s.next(m.Type)
+			if err != nil {
+				s.mu.Unlock()
+				return err
+			}
+			m.Seq = seq.Seq
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
 	v, e := u.sendCipher.Encode(m, b, pre, post, u.pattern.Polarity)
 	if e != nil {
@@ -409,7 +432,9 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 				}
 			}
 		}
-		s.controlSent(m.Type)
+		if s != nil {
+			s.controlSent(m.Type)
+		}
 		return nil
 	}
 	e = wire.WriteFull(u.conn, v)
@@ -417,7 +442,7 @@ func (u *underlay) sendFrame(s *session, m wire.Metadata, b []byte, allocate boo
 		u.cancel()
 		u.closeSocket()
 	}
-	if e == nil {
+	if e == nil && s != nil {
 		s.controlSent(m.Type)
 	}
 	return e
@@ -470,13 +495,19 @@ func (u *underlay) readTCP() {
 			return
 		}
 		u.key = k
+		u.aead = a
 		u.user = user
 		u.recvCipher.AEAD = a
 		r = io.MultiReader(bytes.NewReader(head), u.conn)
 	} else {
-		a, e := mc.New(u.key[:])
-		if e != nil {
-			return
+		a := u.aead
+		if a == nil {
+			var e error
+			a, e = mc.New(u.key[:])
+			if e != nil {
+				return
+			}
+			u.aead = a
 		}
 		u.recvCipher.AEAD = a
 	}
@@ -522,7 +553,7 @@ func (u *underlay) readTCP() {
 		u.mu.Lock()
 		u.last = time.Now()
 		u.mu.Unlock()
-		if e = u.dispatchContext(admissionCtx, seg, u.peer, u.key, u.user); e != nil {
+		if e = u.dispatchContext(admissionCtx, seg, u.peer, u.key, u.aead, u.user); e != nil {
 			return
 		}
 		if stopAuth != nil {
@@ -605,8 +636,10 @@ func (u *underlay) readUDP() {
 		var user User
 		var auth cipher.AEAD
 		if u.server == nil {
-			key, user = u.key, u.user
-			auth, _ = mc.New(key[:])
+			key, user, auth = u.key, u.user, u.aead
+			if auth == nil {
+				auth, _ = mc.New(key[:])
+			}
 			seg, e = wire.OpenDatagram(auth, packet, u.legacy)
 		} else {
 			u.mu.Lock()
@@ -621,7 +654,10 @@ func (u *underlay) readUDP() {
 			u.mu.Unlock()
 			e = errors.New("no key")
 			for _, s := range candidates {
-				auth, _ = mc.New(s.key[:])
+				auth = s.aead
+				if auth == nil {
+					auth, _ = mc.New(s.key[:])
+				}
 				seg, e = wire.OpenDatagram(auth, packet, u.legacy)
 				if e == nil || errors.Is(e, wire.ErrPayloadAuth) {
 					key, user = s.key, s.user
@@ -657,9 +693,9 @@ func (u *underlay) readUDP() {
 	}
 }
 func (u *underlay) dispatch(seg wire.Segment, peer net.Addr, key mc.Key, user User) error {
-	return u.dispatchContext(u.ctx, seg, peer, key, user)
+	return u.dispatchContext(u.ctx, seg, peer, key, nil, user)
 }
-func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer net.Addr, key mc.Key, user User) error {
+func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer net.Addr, key mc.Key, auth cipher.AEAD, user User) error {
 	m := seg.Meta
 	u.mu.Lock()
 	id := u.sid(m.ID, peer)
@@ -711,9 +747,7 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 			if u.udp {
 				return nil
 			}
-			tmp := newSession(u, m.ID, peer, key, user)
-			defer tmp.cancel()
-			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Status: 1}, nil)
+			return u.sendControl(peer, key, auth, user, wire.Metadata{Type: 4, ID: m.ID, Status: 1})
 		}
 		current, usage, err := u.server.admitUser(user)
 		if err != nil {
@@ -723,13 +757,11 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 				// Draining refuses new admissions without stopping siblings.
 				return nil
 			}
-			tmp := newSession(u, m.ID, peer, key, user)
-			defer tmp.cancel()
 			status := byte(0)
 			if errors.Is(err, ErrCapacity) {
 				status = 1
 			}
-			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Status: status}, nil)
+			return u.sendControl(peer, key, auth, user, wire.Metadata{Type: 4, ID: m.ID, Status: status})
 		}
 		user = current
 		handedOff := false
@@ -795,14 +827,10 @@ func (u *underlay) dispatchContext(ctx context.Context, seg wire.Segment, peer n
 	u.mu.Unlock()
 	if s == nil {
 		if u.udp && m.Type == 4 {
-			tmp := newSession(u, m.ID, peer, key, user)
-			defer tmp.cancel()
-			return u.send(tmp, wire.Metadata{Type: 5, ID: m.ID}, nil)
+			return u.sendControl(peer, key, auth, user, wire.Metadata{Type: 5, ID: m.ID})
 		}
 		if m.Type >= 6 {
-			tmp := newSession(u, m.ID, peer, key, user)
-			defer tmp.cancel()
-			return u.send(tmp, wire.Metadata{Type: 4, ID: m.ID, Seq: m.Ack}, nil)
+			return u.sendControl(peer, key, auth, user, wire.Metadata{Type: 4, ID: m.ID, Seq: m.Ack})
 		}
 		return nil
 	}

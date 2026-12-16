@@ -3,6 +3,7 @@ package cipher
 import (
 	"bytes"
 	"encoding/hex"
+	"sync"
 	"testing"
 	"time"
 )
@@ -133,4 +134,57 @@ func TestDeterministicNonceOverlap(t *testing.T) {
 	if e := a.Reserve(k, n, false, false); e != ErrNonceReuse {
 		t.Fatal("budget not enforced")
 	}
+}
+
+func Dec(n Nonce) Nonce {
+	for i := 23; i >= 0; i-- {
+		v := n[i]
+		n[i]--
+		if v != 0 {
+			break
+		}
+	}
+	return n
+}
+
+// Allocator checks explicitly supplied nonces in deterministic audits/fixtures.
+// Live UDP traffic uses PacketNonces and does not retain reservation maps.
+type Allocator struct {
+	mu       sync.Mutex
+	used     map[[56]byte]struct{}
+	perKey   map[Key]int
+	Capacity int
+}
+
+func (a *Allocator) Reserve(k Key, n Nonce, payload, legacy bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.used == nil {
+		a.used = make(map[[56]byte]struct{})
+		a.perKey = make(map[Key]int)
+	}
+	cap := a.Capacity
+	if cap == 0 {
+		cap = 1 << 20
+	}
+	ns := []Nonce{n}
+	if payload && !legacy {
+		ns = append(ns, Inc(n))
+	}
+	if len(a.used)+len(ns) > cap || a.perKey[k]+len(ns) > 1<<18 {
+		return ErrNonceReuse
+	}
+	ids := make([][56]byte, len(ns))
+	for i, v := range ns {
+		copy(ids[i][:32], k[:])
+		copy(ids[i][32:], v[:])
+		if _, ok := a.used[ids[i]]; ok {
+			return ErrNonceReuse
+		}
+	}
+	for _, id := range ids {
+		a.used[id] = struct{}{}
+	}
+	a.perKey[k] += len(ids)
+	return nil
 }

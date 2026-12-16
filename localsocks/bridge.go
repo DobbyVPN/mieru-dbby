@@ -73,24 +73,8 @@ func New(ctx context.Context, c *mieru.Client, o Options) (*Bridge, error) {
 	default:
 		return nil, errors.New("unknown local authentication")
 	}
-	var l net.Listener
-	var e error
-	if o.Transport.StreamListen != nil {
-		l, e = o.Transport.StreamListen(ctx, "tcp", o.ListenAddress)
-	} else {
-		l, e = (&net.ListenConfig{}).Listen(ctx, "tcp", o.ListenAddress)
-	}
+	l, e := lifecycle.OpenTransport(ctx, o.Transport.StreamListen, (&net.ListenConfig{}).Listen, "tcp", o.ListenAddress)
 	if e != nil {
-		if l != nil {
-			l.Close()
-		}
-		return nil, e
-	}
-	if l == nil {
-		return nil, errors.New("local listen hook returned nil")
-	}
-	if e = ctx.Err(); e != nil {
-		l.Close()
 		return nil, e
 	}
 	life, cancel := context.WithCancel(ctx)
@@ -376,23 +360,8 @@ func (b *Bridge) associate(ctx context.Context, c net.Conn) {
 		return
 	}
 	defer remote.Close()
-	var relay net.PacketConn
-	if b.opts.Transport.PacketListen != nil {
-		relay, e = b.opts.Transport.PacketListen(ctx, "udp", "127.0.0.1:0")
-	} else {
-		relay, e = (&net.ListenConfig{}).ListenPacket(ctx, "udp", "127.0.0.1:0")
-	}
-	if ctx.Err() != nil {
-		e = ctx.Err()
-	}
+	relay, e := lifecycle.OpenTransport(ctx, b.opts.Transport.PacketListen, (&net.ListenConfig{}).ListenPacket, "udp", "127.0.0.1:0")
 	if e != nil {
-		if relay != nil {
-			relay.Close()
-		}
-		_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
-		return
-	}
-	if relay == nil {
 		_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
 		return
 	}

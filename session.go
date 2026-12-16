@@ -2,6 +2,7 @@ package mierudbby
 
 import (
 	"context"
+	"crypto/cipher"
 	"fmt"
 	mc "github.com/DobbyVPN/mieru-dbby/cipher"
 	"github.com/DobbyVPN/mieru-dbby/internal/wire"
@@ -33,6 +34,7 @@ type session struct {
 	id                                            uint32
 	peer                                          net.Addr
 	key                                           mc.Key
+	aead                                          cipher.AEAD
 	user                                          User
 	mu                                            sync.Mutex
 	outputMu                                      sync.Mutex
@@ -74,14 +76,14 @@ type session struct {
 }
 
 func newSession(u *underlay, id uint32, peer net.Addr, key mc.Key, user User) *session {
+	aead, _ := mc.New(key[:])
 	idle := heartbeatDelay()
 	now := u.clock()
 	ctx, cancel := context.WithCancel(u.ctx)
-	return &session{ctx: ctx, cancel: cancel, idleInterval: idle, u: u, id: id, peer: peer, key: key, user: user, changed: make(chan struct{}), nonceRewrite: u.pattern.NonceRewriter(), wake: make(chan struct{}, 1), done: make(chan struct{}), reorder: map[uint32]wire.Segment{}, out: map[uint32]*outgoing{}, peerWindow: 16, cwnd: 16, slow: true, lastRecv: now, heartbeat: now.Add(idle), clock: u.clock}
+	return &session{ctx: ctx, cancel: cancel, idleInterval: idle, u: u, id: id, peer: peer, key: key, aead: aead, user: user, changed: make(chan struct{}), nonceRewrite: u.pattern.NonceRewriter(), wake: make(chan struct{}, 1), done: make(chan struct{}), reorder: map[uint32]wire.Segment{}, out: map[uint32]*outgoing{}, peerWindow: 16, cwnd: 16, slow: true, lastRecv: now, heartbeat: now.Add(idle), clock: u.clock}
 }
 func (s *session) signal() {
-	close(s.changed)
-	s.changed = make(chan struct{})
+	s.signalNoWake()
 	select {
 	case s.wake <- struct{}{}:
 	default:
@@ -292,7 +294,7 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 			return ErrCapacity
 		}
 		budget := s.u.r.payloadChanged()
-		if !s.u.udp || len(s.pending) < 1024 && s.outBytes+charge <= s.u.recvLimit && s.u.r.reserveOutgoing(charge) {
+		if !s.u.udp || len(s.pending) < 1024 && s.outBytes+charge <= s.u.recvLimit && s.u.r.reservePool(charge, &s.u.r.speculativeOut) {
 			if !s.u.udp {
 				s.mu.Unlock()
 				return s.u.sendNew(s, wire.Metadata{Type: typ, ID: s.id, Fragment: fragment}, b)
@@ -301,7 +303,7 @@ func (s *session) queue(typ, fragment byte, b []byte) error {
 			m.Fragment = fragment
 			if e != nil {
 				if s.u.udp {
-					s.u.r.releaseOutgoing(charge)
+					s.u.r.releasePool(charge, &s.u.r.speculativeOut)
 				}
 				s.mu.Unlock()
 				return e
@@ -333,7 +335,7 @@ func (s *session) finalize(e error) {
 	s.closed = true
 	s.err = e
 	s.cancel()
-	s.u.r.releaseOutgoing(s.outBytes)
+	s.u.r.releasePool(s.outBytes, &s.u.r.speculativeOut)
 	s.outBytes = 0
 	s.pending = nil
 	s.out = nil
@@ -401,6 +403,21 @@ func (s *session) writeError() error {
 	return ErrClosed
 }
 
+func (s *session) prepareCloseLocked() (wire.Metadata, bool) {
+	if s.closeAttempted || (s.u.server == nil && !s.openSent) || s.u.ctx.Err() != nil {
+		return wire.Metadata{}, false
+	}
+	if s.closeRequest == nil {
+		v, err := s.next(4)
+		if err != nil {
+			return wire.Metadata{}, false
+		}
+		s.closeRequest = &outgoing{m: v}
+	}
+	s.closeAttempted = true
+	return s.closeRequest.m, true
+}
+
 // interrupt releases local ownership immediately. A bounded, owned worker sends
 // the terminal control after any in-flight frame, preserving sibling framing.
 func (s *session) interrupt(err error) {
@@ -416,14 +433,7 @@ func (s *session) interrupt(err error) {
 	s.closing = true
 	s.interrupted = true
 	s.cancel()
-	var m wire.Metadata
-	notify := !s.closeAttempted && (s.u.server != nil || s.openSent) && s.u.ctx.Err() == nil
-	if notify {
-		var e error
-		m, e = s.next(4)
-		notify = e == nil
-		s.closeAttempted = true
-	}
+	m, notify := s.prepareCloseLocked()
 	s.signal()
 	s.mu.Unlock()
 	s.finalize(err)
@@ -473,22 +483,7 @@ func (s *session) abort(e error) {
 		s.mu.Unlock()
 		return
 	}
-	var m wire.Metadata
-	send := !s.closeAttempted && (s.u.server != nil || s.openSent) && s.u.ctx.Err() == nil
-	if send {
-		if s.closeRequest == nil {
-			v, err := s.next(4)
-			if err != nil {
-				send = false
-			} else {
-				s.closeRequest = &outgoing{m: v}
-			}
-		}
-		if send {
-			m = s.closeRequest.m
-			s.closeAttempted = true
-		}
-	}
+	m, send := s.prepareCloseLocked()
 	s.mu.Unlock()
 	if send {
 		_ = s.u.send(s, m, nil)
@@ -781,7 +776,7 @@ func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
 	}
 	reserved := false
 	if future {
-		reserved = s.u.r.reserveFuture(len(seg.Body))
+		reserved = s.u.r.reservePool(len(seg.Body), &s.u.r.speculativeIn)
 	} else {
 		reserved = s.u.r.reserve(len(seg.Body))
 	}
@@ -851,7 +846,7 @@ func (s *session) acknowledge(bound uint32, standalone bool) {
 			delete(s.out, k)
 			charge := 3 * len(o.b)
 			s.outBytes -= charge
-			s.u.r.releaseOutgoing(charge)
+			s.u.r.releasePool(charge, &s.u.r.speculativeOut)
 			if s.slow {
 				s.cwnd = min(4096, s.cwnd+1)
 			} else {
