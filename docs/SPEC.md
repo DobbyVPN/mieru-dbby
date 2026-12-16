@@ -97,7 +97,7 @@ Rules:
 - The mode is a static per-endpoint setting on both client and server. **[dbby choice]** There is no fallback and no probing of the other mode.
 - **Mismatch symptom:** metadata still authenticates, but every segment that carries a payload fails its payload open and is dropped. Only zero-payload segments survive, including a payload-free open, ACKs, heartbeats, open responses and close messages. With ordinary encoding and the usual short first write, the session fails to *open*: the client's first write (normally the SOCKS request, ≤ 1,024 bytes) rides inside the open request as payload, so the open request itself is dropped and retransmitted until the session gives up.
 - **[dbby choice]** In safe mode, when metadata opens but the payload does not, `mieru-dbby` MUST count the event, log the first occurrence per peer address at debug level, and drop the datagram.
-- `UnsafeLegacyUDP` defaults to false. The Go field is exactly `UnsafeLegacyUDP`; the JSON and TOML key is exactly `unsafeLegacyUDP`. Never expose an ambiguous compatibility alias or infer this flag from imported UDP endpoints.
+- `UnsafeLegacyUDP` defaults to false. The Go field is exactly `UnsafeLegacyUDP`; the JSON key is exactly `unsafeLegacyUDP`. Never expose an ambiguous compatibility alias or infer this flag from imported UDP endpoints.
 - A retransmission is always a newly encrypted datagram with a fresh `Nm`; it retains its logical sequence number. Never allocate consecutive metadata nonces, since that would overlap a preceding payload nonce. **[dbby choice, current allocation clarification]** Draw fresh CSPRNG bytes, shape the prefix, replace bytes `[12:20]` with an eight-round keyed Feistel permutation of a synchronized instance-wide 64-bit counter, then apply the hint. Consume and reject any counter whose hinted final four bytes are all `ff`, preventing the payload increment from carrying into the counter field. This gives disjoint metadata/payload pairs within an instance, in O(1) retained state. Share the counter across all users, directions and slot keys; never reset it at slot rollover and fail closed at exhaustion. Each key gets a subset of at most 2^64 allocated datagrams, or at most 2^65 AEAD operations, including the reduction from rejected inputs. This instance-wide bound satisfies the live per-key allocation bound without a per-key map. Fixture allocator limits are separate. The permutation establishes uniqueness structurally; it does not constitute independent certification of broader cryptographic strength or a recommended maximum operational key lifetime. Expose deterministic allocation tests detecting pair overlap. With a fixed 12-byte prefix and hint only 64 variable counter bits remain across independent instances; shaping is not a global uniqueness proof. The two operations within a datagram are deterministically separated; independent senders cannot provide a global collision guarantee without coordination. Do not claim U2a eliminates that residual random-collision risk.
 - Client key: one slot-0 key per UDP underlay, fixed at creation. New sessions stop being placed on that underlay 60 s after creation (4.11). Existing sessions keep the key.
 - Server key per session: the key matched by the session's first authenticated datagram. Later datagrams from the same address are tried with it first (4.10).
@@ -862,18 +862,6 @@ listenAddress = "127.0.0.1:1080"
 authentication = "none"
 ```
 
-Minimal server TOML (replace fixture credentials for deployment):
-
-```toml
-[server]
-listenAddress = "0.0.0.0"
-[[server.ports]]
-port = 8964
-network = "tcp"
-[[server.users]]
-name = "alice"
-password = "test-only"
-```
 
 Use a UDP port binding on both candidate endpoints to select U2a; omitted `unsafeLegacyUDP` remains false. Stock UDP requires explicit `unsafeLegacyUDP = true` on the candidate endpoint and an accompanying warning. This flag has no TCP effect.
 
@@ -883,20 +871,10 @@ The README MUST present an Apache-2.0 embeddable Go library and standalone multi
 
 Explain U2a, its within-datagram nonce separation, residual nonce-allocation obligations, and the explicit unsafe compatibility switch. Link [enfein/mieru#338](https://github.com/enfein/mieru/issues/338) as the project reference. TCP interoperability and opt-in legacy UDP interoperability must be distinguished from default candidate-to-candidate UDP. Payload-free controls and provisional SOCKS success do not establish end-to-end interoperation. Document the baseline UDP close limitation honestly.
 
-Include runnable quick starts for a library client, a library server, `mieru-dbby client -config client.toml`, `mieru-dbby server -config server.toml`, native JSON/TOML, both compatibility JSON imports, binary-link import, and the protected-socket/local-SOCKS adapter. Include readiness and signal-shutdown examples. Explain local SOCKS credentials separately from protocol credentials, cancellation/deadlines, all finite resource defaults, replay-cache memory, remote DNS, quotas, policy hooks and unsupported egress chaining. Provide a TCP/UDP × CONNECT/UDP-ASSOCIATE compatibility table with test status, not presumed passes.
+Include runnable quick starts for a library client, a library server, `mieru-dbby client -config client.json`, `mieru-dbby server -config server.json`, native JSON, both compatibility JSON imports, binary-link import, and the protected-socket/local-SOCKS adapter. Include readiness and signal-shutdown examples. Explain local SOCKS credentials separately from protocol credentials, cancellation/deadlines, all finite resource defaults, replay-cache memory, remote DNS, quotas, policy hooks and unsupported egress chaining. Provide a TCP/UDP × CONNECT/UDP-ASSOCIATE compatibility table with test status, not presumed passes.
 
 Release publication requires exclusive registry write authority for the Release workflow’s `publish` job. This is an external administrative precondition: administrators must restrict package/Actions write grants and other publishing credentials, and the workflow cannot enforce or verify those registry permissions. Workflow concurrency and the local publication lock serialize cooperating publishers. Existing exact tags must match the candidate digest; every copy must re-read and verify the remote digest, failing on mismatch or inspection/digest errors. Registry tag writes remain unconditional. An independent writer can insert content between the absence check and copy and have it overwritten before verification, or replace content after verification. These checks do not provide registry-side compare-and-swap or immutable tags; digest references provide stable content identity.
 
-The following repository counts describe the current implementation rather than the wire protocol. Regenerate both tables using `python3 scripts/update_metrics.py`; CI checks exact values with `--check`. Go tests count top-level `Test…` functions, excluding subtests and `TestMain`.
-
-| Metric | Count |
-|---|---:|
-| Tracked files | 89 |
-| Production Go files | 26 |
-| Go test files | 37 |
-| Go source lines (excluding tests and vendor) | 7712 |
-| Top-level tests | 172 |
-| Python release-policy tests | 16 |
 
 Add a measured-metrics table with placeholders explicitly marked **not measured** for binary size, idle RSS, RSS under stated concurrency, goroutine count, throughput, RTT/handshake latency, and impaired-UDP delivery. Later measurements must include hardware, OS, Go version, build options, load, directions, codec/transport and test date. Do not copy upstream performance claims.
 
@@ -1040,7 +1018,7 @@ A `mieru://` URI contains standard padded Base64 of a binary client document. Pr
 mieru://Ci0KAXASEgoFYWxpY2USCXRlc3Qtb25seRoSCgkxOTIuMC4yLjIaBQiERhACMAESAXAYhUYguAg=
 ```
 
-Decoded document has active profile `p`, username `alice`, password `test-only`, server `192.0.2.2`, binding TCP `8964`, standard handshake, RPC port `8965`, and local SOCKS port `1080`. The simple import returns only the normalized transport config; RPC/SOCKS port values are inert document data and never open sockets. `UnsafeLegacyUDP` remains false. Test equivalent upstream JSON, native JSON, and native TOML against the same normalized config and actual connection. Also test two profiles, a domain endpoint overriding its IP field, an inclusive port range, a hashed credential, explicit zero pattern caps, malformed Base64, truncated binary input, and an unknown active profile. A failed import must leave the previous usable config intact. Importing an upstream UDP binding must never implicitly opt into legacy crypto.
+Decoded document has active profile `p`, username `alice`, password `test-only`, server `192.0.2.2`, binding TCP `8964`, standard handshake, RPC port `8965`, and local SOCKS port `1080`. The simple import returns only the normalized transport config; RPC/SOCKS port values are inert document data and never open sockets. `UnsafeLegacyUDP` remains false. Test equivalent upstream JSON, native JSON against the same normalized config and actual connection. Also test two profiles, a domain endpoint overriding its IP field, an inclusive port range, a hashed credential, explicit zero pattern caps, malformed Base64, truncated binary input, and an unknown active profile. A failed import must leave the previous usable config intact. Importing an upstream UDP binding must never implicitly opt into legacy crypto.
 
 
 Additional byte-level checks:
@@ -1066,7 +1044,7 @@ Use deterministic per-direction 1% and 5% packet-loss schedules, burst loss and 
 
 Fresh clocks at offsets 0 and exact ±60 seconds pass; exact ±120/±300 seconds fail application delivery away from minute-boundary ambiguity. Test the KDF midpoint separately and keep an established connection alive across it. Each record still passes freshness. A duplicate TCP initial flight admits no extra destination; same-source UDP duplication delivers application bytes at most once; a replay from a new fixture source admits no extra session. Fresh valid controls must work afterward.
 
-Validate bridge construction reserves an address before Open, another binder cannot take it, Open serves on the same socket, WaitReady cancels, RFC 1929 works, UDP BND is reachable and replies use that socket, Close before/after Open frees all resources, repeated Open while running is harmless, Open after Close returns ErrClosed, and signal shutdown releases ports. Exercise resource ceilings under admission floods and stalled readers. The native JSON and TOML examples and the binary-link fixture must normalize consistently.
+Validate bridge construction reserves an address before Open, another binder cannot take it, Open serves on the same socket, WaitReady cancels, RFC 1929 works, UDP BND is reachable and replies use that socket, Close before/after Open frees all resources, repeated Open while running is harmless, Open after Close returns ErrClosed, and signal shutdown releases ports. Exercise resource ceilings under admission floods and stalled readers. The native JSON examples and the binary-link fixture must normalize consistently.
 
 A verifier owns destination evidence, faults, timeouts and raw verdicts. Include a known-good end-to-end sentinel and a deliberate expected-response-digest mismatch sentinel; the latter must yield raw FAIL despite successful process exits. Missing routes or untriggered faults are UNEXERCISED, not PASS; infrastructure errors are HARNESS_ERROR. Keep captures, source/binary provenance, credentials, internal diagnostics and source-derived details in the verifier room. Return only allowlisted behavioral reports: spec version, synthetic case ID, role/transport/application, controlled condition and whether observed, expected/observed byte counts/digest match/terminal state, repetitions, verdict and a plain-language symptom. The clean author receives no raw logs, source-location references, internal symbols or revision hashes.
 

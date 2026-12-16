@@ -2,7 +2,9 @@
 package model
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"time"
@@ -30,102 +32,102 @@ type ListenFunc func(context.Context, string, string) (net.Listener, error)
 type PacketListenFunc func(context.Context, string, string) (net.PacketConn, error)
 type ResolveFunc func(context.Context, string) ([]net.IP, error)
 type Transport struct {
-	Dialer             DialFunc         `json:"-" toml:"-"`
-	PacketDialer       PacketDialFunc   `json:"-" toml:"-"`
-	Resolver           ResolveFunc      `json:"-" toml:"-"`
-	StreamListen       ListenFunc       `json:"-" toml:"-"`
-	PacketListen       PacketListenFunc `json:"-" toml:"-"`
-	EgressDialer       DialFunc         `json:"-" toml:"-"`
-	EgressPacketListen PacketListenFunc `json:"-" toml:"-"`
+	Dialer             DialFunc         `json:"-"`
+	PacketDialer       PacketDialFunc   `json:"-"`
+	Resolver           ResolveFunc      `json:"-"`
+	StreamListen       ListenFunc       `json:"-"`
+	PacketListen       PacketListenFunc `json:"-"`
+	EgressDialer       DialFunc         `json:"-"`
+	EgressPacketListen PacketListenFunc `json:"-"`
 }
 type PortSpec struct {
-	Port    int    `json:"port,omitempty" toml:"port"`
-	Range   string `json:"range,omitempty" toml:"range"`
-	Network string `json:"network" toml:"network"`
+	Port    int    `json:"port,omitempty"`
+	Range   string `json:"range,omitempty"`
+	Network string `json:"network"`
 }
 type Endpoint struct {
-	Host  string     `json:"host" toml:"host"`
-	Ports []PortSpec `json:"ports" toml:"ports"`
+	Host  string     `json:"host"`
+	Ports []PortSpec `json:"ports"`
 }
 type Limits struct {
-	MaxUnderlays          int      `json:"maxUnderlays,omitempty" toml:"maxUnderlays"`
-	MaxSessions           int      `json:"maxSessions,omitempty" toml:"maxSessions"`
-	MaxSessionRecvBytes   int      `json:"maxSessionRecvBytes,omitempty" toml:"maxSessionRecvBytes"`
-	ReplayCapacity        *int     `json:"replayCapacity,omitempty" toml:"replayCapacity"`
-	DialTimeout           Duration `json:"dialTimeout,omitempty" toml:"dialTimeout"`
-	HandshakeTimeout      Duration `json:"handshakeTimeout,omitempty" toml:"handshakeTimeout"`
-	MaxConcurrentSessions int      `json:"maxConcurrentSessions,omitempty" toml:"maxConcurrentSessions"`
-	AcceptBacklog         int      `json:"acceptBacklog,omitempty" toml:"acceptBacklog"`
+	MaxUnderlays          int      `json:"maxUnderlays,omitempty"`
+	MaxSessions           int      `json:"maxSessions,omitempty"`
+	MaxSessionRecvBytes   int      `json:"maxSessionRecvBytes,omitempty"`
+	ReplayCapacity        *int     `json:"replayCapacity,omitempty"`
+	DialTimeout           Duration `json:"dialTimeout,omitempty"`
+	HandshakeTimeout      Duration `json:"handshakeTimeout,omitempty"`
+	MaxConcurrentSessions int      `json:"maxConcurrentSessions,omitempty"`
+	AcceptBacklog         int      `json:"acceptBacklog,omitempty"`
 }
 type ClientConfig struct {
-	Username        string          `json:"username" toml:"username"`
-	Password        string          `json:"password,omitempty" toml:"password"`
-	HashedPassword  string          `json:"hashedPassword,omitempty" toml:"hashedPassword"`
-	Servers         []Endpoint      `json:"servers" toml:"servers"`
-	MTU             int             `json:"mtu,omitempty" toml:"mtu"`
-	Multiplexing    string          `json:"multiplexing,omitempty" toml:"multiplexing"`
-	HandshakeNoWait bool            `json:"handshakeNoWait,omitempty" toml:"handshakeNoWait"`
-	TrafficPattern  *TrafficPattern `json:"trafficPattern,omitempty" toml:"trafficPattern"`
-	UnsafeLegacyUDP bool            `json:"unsafeLegacyUDP,omitempty" toml:"unsafeLegacyUDP"`
-	Limits          Limits          `json:"limits,omitempty" toml:"limits"`
-	Transport       Transport       `json:"-" toml:"-"`
+	Username        string          `json:"username"`
+	Password        string          `json:"password,omitempty"`
+	HashedPassword  string          `json:"hashedPassword,omitempty"`
+	Servers         []Endpoint      `json:"servers"`
+	MTU             int             `json:"mtu,omitempty"`
+	Multiplexing    string          `json:"multiplexing,omitempty"`
+	HandshakeNoWait bool            `json:"handshakeNoWait,omitempty"`
+	TrafficPattern  *TrafficPattern `json:"trafficPattern,omitempty"`
+	UnsafeLegacyUDP bool            `json:"unsafeLegacyUDP,omitempty"`
+	Limits          Limits          `json:"limits,omitempty"`
+	Transport       Transport       `json:"-"`
 }
 type Quota struct {
-	Days      int   `json:"days" toml:"days"`
-	Megabytes int64 `json:"megabytes" toml:"megabytes"`
+	Days      int   `json:"days"`
+	Megabytes int64 `json:"megabytes"`
 }
 type User struct {
-	Name            string  `json:"name" toml:"name"`
-	Password        string  `json:"password,omitempty" toml:"password"`
-	HashedPassword  string  `json:"hashedPassword,omitempty" toml:"hashedPassword"`
-	Quotas          []Quota `json:"quotas,omitempty" toml:"quotas"`
-	AllowPrivateIP  bool    `json:"allowPrivateIP,omitempty" toml:"allowPrivateIP"`
-	AllowLoopbackIP bool    `json:"allowLoopbackIP,omitempty" toml:"allowLoopbackIP"`
+	Name            string  `json:"name"`
+	Password        string  `json:"password,omitempty"`
+	HashedPassword  string  `json:"hashedPassword,omitempty"`
+	Quotas          []Quota `json:"quotas,omitempty"`
+	AllowPrivateIP  bool    `json:"allowPrivateIP,omitempty"`
+	AllowLoopbackIP bool    `json:"allowLoopbackIP,omitempty"`
 }
 type DNS struct {
-	DualStack string            `json:"dualStack,omitempty" toml:"dualStack"`
-	Hosts     map[string]string `json:"hosts,omitempty" toml:"hosts"`
+	DualStack string            `json:"dualStack,omitempty"`
+	Hosts     map[string]string `json:"hosts,omitempty"`
 }
 type ServerConfig struct {
-	ListenAddress     string                                          `json:"listenAddress,omitempty" toml:"listenAddress"`
-	Ports             []PortSpec                                      `json:"ports" toml:"ports"`
-	Users             []User                                          `json:"users" toml:"users"`
-	MTU               int                                             `json:"mtu,omitempty" toml:"mtu"`
-	UserHintMandatory bool                                            `json:"userHintMandatory,omitempty" toml:"userHintMandatory"`
-	TCPIdleTimeout    Duration                                        `json:"tcpIdleTimeout,omitempty" toml:"tcpIdleTimeout"`
-	DNS               DNS                                             `json:"dns,omitempty" toml:"dns"`
-	TrafficPattern    *TrafficPattern                                 `json:"trafficPattern,omitempty" toml:"trafficPattern"`
-	UnsafeLegacyUDP   bool                                            `json:"unsafeLegacyUDP,omitempty" toml:"unsafeLegacyUDP"`
-	Limits            Limits                                          `json:"limits,omitempty" toml:"limits"`
-	Transport         Transport                                       `json:"-" toml:"-"`
-	Policy            func(context.Context, string, Addr, byte) error `json:"-" toml:"-"`
+	ListenAddress     string                                          `json:"listenAddress,omitempty"`
+	Ports             []PortSpec                                      `json:"ports"`
+	Users             []User                                          `json:"users"`
+	MTU               int                                             `json:"mtu,omitempty"`
+	UserHintMandatory bool                                            `json:"userHintMandatory,omitempty"`
+	TCPIdleTimeout    Duration                                        `json:"tcpIdleTimeout,omitempty"`
+	DNS               DNS                                             `json:"dns,omitempty"`
+	TrafficPattern    *TrafficPattern                                 `json:"trafficPattern,omitempty"`
+	UnsafeLegacyUDP   bool                                            `json:"unsafeLegacyUDP,omitempty"`
+	Limits            Limits                                          `json:"limits,omitempty"`
+	Transport         Transport                                       `json:"-"`
+	Policy            func(context.Context, string, Addr, byte) error `json:"-"`
 }
 type TrafficPattern struct {
-	Seed        *int32        `json:"seed,omitempty" toml:"seed"`
-	UnlockAll   *bool         `json:"unlockAll,omitempty" toml:"unlockAll"`
-	TCPFragment *TCPFragment  `json:"tcpFragment,omitempty" toml:"tcpFragment"`
-	Nonce       *NoncePattern `json:"nonce,omitempty" toml:"nonce"`
-	Padding     *Padding      `json:"padding,omitempty" toml:"padding"`
-	LowEntropy  *LowEntropy   `json:"lowEntropy,omitempty" toml:"lowEntropy"`
+	Seed        *int32        `json:"seed,omitempty"`
+	UnlockAll   *bool         `json:"unlockAll,omitempty"`
+	TCPFragment *TCPFragment  `json:"tcpFragment,omitempty"`
+	Nonce       *NoncePattern `json:"nonce,omitempty"`
+	Padding     *Padding      `json:"padding,omitempty"`
+	LowEntropy  *LowEntropy   `json:"lowEntropy,omitempty"`
 }
 type TCPFragment struct {
-	Enable     *bool `json:"enable,omitempty" toml:"enable"`
-	MaxSleepMs *int  `json:"maxSleepMs,omitempty" toml:"maxSleepMs"`
+	Enable     *bool `json:"enable,omitempty"`
+	MaxSleepMs *int  `json:"maxSleepMs,omitempty"`
 }
 type NoncePattern struct {
-	Type                *int     `json:"type,omitempty" toml:"type"`
-	ApplyToAllUDPPacket *bool    `json:"applyToAllUDPPacket,omitempty" toml:"applyToAllUDPPacket"`
-	MinLen              *int     `json:"minLen,omitempty" toml:"minLen"`
-	MaxLen              *int     `json:"maxLen,omitempty" toml:"maxLen"`
-	CustomHexStrings    []string `json:"customHexStrings,omitempty" toml:"customHexStrings"`
+	Type                *int     `json:"type,omitempty"`
+	ApplyToAllUDPPacket *bool    `json:"applyToAllUDPPacket,omitempty"`
+	MinLen              *int     `json:"minLen,omitempty"`
+	MaxLen              *int     `json:"maxLen,omitempty"`
+	CustomHexStrings    []string `json:"customHexStrings,omitempty"`
 }
 type Padding struct {
-	MaxMiddlePaddingLen *int `json:"maxMiddlePaddingLen,omitempty" toml:"maxMiddlePaddingLen"`
-	MaxEndPaddingLen    *int `json:"maxEndPaddingLen,omitempty" toml:"maxEndPaddingLen"`
+	MaxMiddlePaddingLen *int `json:"maxMiddlePaddingLen,omitempty"`
+	MaxEndPaddingLen    *int `json:"maxEndPaddingLen,omitempty"`
 }
 type LowEntropy struct {
-	Mode         *int `json:"mode,omitempty" toml:"mode"`
-	MaskRotation *int `json:"maskRotation,omitempty" toml:"maskRotation"`
+	Mode         *int `json:"mode,omitempty"`
+	MaskRotation *int `json:"maskRotation,omitempty"`
 }
 
 type ValidationError struct {
@@ -135,3 +137,53 @@ type ValidationError struct {
 
 func (e *ValidationError) Error() string { return "invalid " + e.Field + ": " + e.Reason }
 func Invalid(f, r string) error          { return &ValidationError{f, r} }
+
+func (l *Limits) UnmarshalJSON(data []byte) error {
+	type alias Limits
+	aux := struct {
+		*alias
+		DialTimeout      *string `json:"dialTimeout"`
+		HandshakeTimeout *string `json:"handshakeTimeout"`
+	}{alias: (*alias)(l)}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&aux); err != nil {
+		return err
+	}
+	if aux.DialTimeout != nil {
+		v, err := time.ParseDuration(*aux.DialTimeout)
+		if err != nil {
+			return Invalid("limits.dialTimeout", "invalid duration")
+		}
+		l.DialTimeout = v
+	}
+	if aux.HandshakeTimeout != nil {
+		v, err := time.ParseDuration(*aux.HandshakeTimeout)
+		if err != nil {
+			return Invalid("limits.handshakeTimeout", "invalid duration")
+		}
+		l.HandshakeTimeout = v
+	}
+	return nil
+}
+
+func (s *ServerConfig) UnmarshalJSON(data []byte) error {
+	type alias ServerConfig
+	aux := struct {
+		*alias
+		TCPIdleTimeout *string `json:"tcpIdleTimeout"`
+	}{alias: (*alias)(s)}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&aux); err != nil {
+		return err
+	}
+	if aux.TCPIdleTimeout != nil {
+		v, err := time.ParseDuration(*aux.TCPIdleTimeout)
+		if err != nil {
+			return Invalid("tcpIdleTimeout", "invalid duration")
+		}
+		s.TCPIdleTimeout = v
+	}
+	return nil
+}

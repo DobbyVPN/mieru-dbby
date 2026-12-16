@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	mc "github.com/DobbyVPN/mieru-dbby/cipher"
+	"github.com/DobbyVPN/mieru-dbby/internal/lifecycle"
 	"github.com/DobbyVPN/mieru-dbby/replay"
 	"io"
 	"net"
@@ -46,87 +47,21 @@ func resolve(ctx context.Context, t Transport, host string) ([]net.IP, error) {
 	return out, nil
 }
 func dial(ctx context.Context, t Transport, network, address string, egress bool) (net.Conn, error) {
-	if e := ctx.Err(); e != nil {
-		return nil, e
-	}
 	f := t.Dialer
 	if egress {
 		f = t.EgressDialer
 	}
-	var c net.Conn
-	var e error
-	if f != nil {
-		c, e = f(ctx, network, address)
-	} else {
-		c, e = (&net.Dialer{}).DialContext(ctx, network, address)
-	}
-	if ctx.Err() != nil {
-		e = ctx.Err()
-	}
-	if e != nil {
-		if c != nil {
-			c.Close()
-		}
-		return nil, e
-	}
-	if c == nil {
-		return nil, errors.New("transport returned a nil connection")
-	}
-	return c, nil
+	return lifecycle.OpenTransport(ctx, f, (&net.Dialer{}).DialContext, network, address)
 }
 func listen(ctx context.Context, t Transport, n, a string) (net.Listener, error) {
-	if e := ctx.Err(); e != nil {
-		return nil, e
-	}
-	var l net.Listener
-	var e error
-	if t.StreamListen != nil {
-		l, e = t.StreamListen(ctx, n, a)
-	} else {
-		l, e = (&net.ListenConfig{}).Listen(ctx, n, a)
-	}
-	if ctx.Err() != nil {
-		e = ctx.Err()
-	}
-	if e != nil {
-		if l != nil {
-			l.Close()
-		}
-		return nil, e
-	}
-	if l == nil {
-		return nil, errors.New("transport returned a nil listener")
-	}
-	return l, nil
+	return lifecycle.OpenTransport(ctx, t.StreamListen, (&net.ListenConfig{}).Listen, n, a)
 }
 func packetListen(ctx context.Context, t Transport, n, a string, egress bool) (net.PacketConn, error) {
-	if e := ctx.Err(); e != nil {
-		return nil, e
-	}
 	f := t.PacketListen
 	if egress {
 		f = t.EgressPacketListen
 	}
-	var pc net.PacketConn
-	var e error
-	if f != nil {
-		pc, e = f(ctx, n, a)
-	} else {
-		pc, e = (&net.ListenConfig{}).ListenPacket(ctx, n, a)
-	}
-	if ctx.Err() != nil {
-		e = ctx.Err()
-	}
-	if e != nil {
-		if pc != nil {
-			pc.Close()
-		}
-		return nil, e
-	}
-	if pc == nil {
-		return nil, errors.New("transport returned a nil packet listener")
-	}
-	return pc, nil
+	return lifecycle.OpenTransport(ctx, f, (&net.ListenConfig{}).ListenPacket, n, a)
 }
 
 type connectedPacket struct{ net.Conn }
@@ -142,24 +77,8 @@ func (c *connectedPacket) WriteTo(b []byte, a net.Addr) (int, error) {
 	return c.Write(b)
 }
 func packetDial(ctx context.Context, t Transport, n, a string) (net.PacketConn, error) {
-	if e := ctx.Err(); e != nil {
-		return nil, e
-	}
 	if t.PacketDialer != nil {
-		pc, e := t.PacketDialer(ctx, n, a)
-		if ctx.Err() != nil {
-			e = ctx.Err()
-		}
-		if e != nil {
-			if pc != nil {
-				pc.Close()
-			}
-			return nil, e
-		}
-		if pc == nil {
-			return nil, errors.New("transport returned a nil packet dial")
-		}
-		return pc, nil
+		return lifecycle.OpenTransport(ctx, t.PacketDialer, nil, n, a)
 	}
 	c, e := dial(ctx, t, n, a, false)
 	if e != nil {
@@ -203,14 +122,8 @@ func newResources(l Limits, server bool) *resources {
 
 // Each speculative direction has an independent quarter of the aggregate
 // budget. Together they leave half available for contiguous input.
-func (r *resources) reserve(n int) bool { return r.reservePayload(n, nil) }
-func (r *resources) reserveFuture(n int) bool {
-	return r.reservePayload(n, &r.speculativeIn)
-}
-func (r *resources) reserveOutgoing(n int) bool {
-	return r.reservePayload(n, &r.speculativeOut)
-}
-func (r *resources) reservePayload(n int, pool *int64) bool {
+func (r *resources) reserve(n int) bool { return r.reservePool(n, nil) }
+func (r *resources) reservePool(n int, pool *int64) bool {
 	r.budgetMu.Lock()
 	defer r.budgetMu.Unlock()
 	if n < 0 || r.bytes.Load()+int64(n) > r.maxBytes || pool != nil && *pool+int64(n) > r.maxBytes/4 {
@@ -222,11 +135,18 @@ func (r *resources) reservePayload(n int, pool *int64) bool {
 	}
 	return true
 }
-func (r *resources) releaseOutgoing(n int) {
+func (r *resources) releasePool(n int, pool *int64) {
+	if n == 0 {
+		return
+	}
+	r.bytes.Add(-int64(n))
 	r.budgetMu.Lock()
-	r.speculativeOut -= int64(n)
+	if pool != nil {
+		*pool -= int64(n)
+	}
+	close(r.budgetChange)
+	r.budgetChange = make(chan struct{})
 	r.budgetMu.Unlock()
-	r.release(n)
 }
 
 // promote preserves total ownership when a future fragment becomes contiguous.
@@ -245,16 +165,7 @@ func (r *resources) payloadChanged() <-chan struct{} {
 	defer r.budgetMu.Unlock()
 	return r.budgetChange
 }
-func (r *resources) release(n int) {
-	if n == 0 {
-		return
-	}
-	r.bytes.Add(-int64(n))
-	r.budgetMu.Lock()
-	close(r.budgetChange)
-	r.budgetChange = make(chan struct{})
-	r.budgetMu.Unlock()
-}
+func (r *resources) release(n int) { r.releasePool(n, nil) }
 func (r *resources) admit() bool {
 	for {
 		v := r.sessions.Load()

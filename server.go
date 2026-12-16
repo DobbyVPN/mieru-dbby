@@ -19,11 +19,16 @@ type accountUser struct {
 	user User
 	hash mc.Key
 }
+type derivedKey struct {
+	key  mc.Key
+	aead cipher.AEAD
+}
+
 type registry struct {
 	users []accountUser
 	mu    sync.Mutex
 	slot  int64
-	keys  [][3]mc.Key
+	keys  [][3]derivedKey
 }
 
 // Each user retains at most 4 KiB of quota buckets, independent of the window.
@@ -297,7 +302,7 @@ retry:
 		slot := mc.Slot(time.Now())
 		if g.keys == nil || g.slot != slot {
 			g.slot = slot
-			g.keys = make([][3]mc.Key, len(g.users))
+			g.keys = make([][3]derivedKey, len(g.users))
 			for i, u := range g.users {
 				if err := ctx.Err(); err != nil {
 					g.keys = nil // a later trial must rebuild the incomplete cache
@@ -305,7 +310,9 @@ retry:
 					return nil, mc.Key{}, User{}, err
 				}
 				for j := 0; j < 3; j++ {
-					g.keys[i][j] = mc.Derive(u.hash, slot+int64(j-1)*120)
+					k := mc.Derive(u.hash, slot+int64(j-1)*120)
+					a, _ := mc.New(k[:])
+					g.keys[i][j] = derivedKey{key: k, aead: a}
 				}
 			}
 		}
@@ -322,16 +329,15 @@ retry:
 				if mc.MatchesHint(n, u.user.Name) != hint {
 					continue
 				}
-				for _, k := range keys[i] {
-					a, _ := mc.New(k[:])
-					if _, e := a.Open(nil, n[:], metadata, nil); e == nil {
+				for _, dk := range keys[i] {
+					if _, e := dk.aead.Open(nil, n[:], metadata, nil); e == nil {
 						s.mu.Lock()
 						same := s.registry == g
 						s.mu.Unlock()
 						if !same {
 							continue retry
 						}
-						return a, k, u.user, nil
+						return dk.aead, dk.key, u.user, nil
 					}
 				}
 			}
@@ -523,7 +529,6 @@ func (s *Server) Close() error {
 		s.mu.Unlock()
 		s.closeSockets()
 		<-s.startupDone
-		s.closeSockets()
 		s.readyOnce.Do(func() { close(s.ready) })
 		s.workers.Wait()
 		s.r.discardAll()

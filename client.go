@@ -155,14 +155,7 @@ retry:
 		ch := c.changed
 		go func() {
 			defer c.workers.Done()
-			for _, old := range retired {
-				old.stop()
-			}
-			c.mu.Lock()
-			c.pending -= len(retired)
-			close(c.changed)
-			c.changed = make(chan struct{})
-			c.mu.Unlock()
+			c.finishRetire(retired)
 		}()
 		c.mu.Unlock()
 		select {
@@ -302,6 +295,7 @@ func (c *Client) connect(ctx context.Context) (*underlay, error) {
 		address := net.JoinHostPort(ip.String(), strconv.Itoa(b.port))
 		u := makeUnderlay(context.WithoutCancel(ctx), c.r, c.pattern, c.cfg.MTU, c.cfg.Limits.MaxSessionRecvBytes, c.cfg.UnsafeLegacyUDP)
 		u.key = mc.Derive(h, mc.Slot(time.Now()))
+		u.aead, _ = mc.New(u.key[:])
 		u.user = User{Name: c.cfg.Username}
 		u.udp = b.network == "udp"
 		if u.udp {
@@ -692,14 +686,18 @@ func (c *Client) retireIdle(interval time.Duration) {
 	c.underlays = keep
 	c.pending += len(retired)
 	c.mu.Unlock()
+	if len(retired) > 0 {
+		c.finishRetire(retired)
+	}
+}
+
+func (c *Client) finishRetire(retired []*underlay) {
 	for _, u := range retired {
 		u.stop()
 	}
 	c.mu.Lock()
 	c.pending -= len(retired)
-	if len(retired) > 0 {
-		close(c.changed)
-		c.changed = make(chan struct{})
-	}
+	close(c.changed)
+	c.changed = make(chan struct{})
 	c.mu.Unlock()
 }

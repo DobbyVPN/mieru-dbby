@@ -3,6 +3,8 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
+	"io"
 	"sync"
 )
 
@@ -24,4 +26,28 @@ func AfterFunc(ctx context.Context, callback func()) func() bool {
 		<-done
 		return stopped
 	}
+}
+
+func OpenTransport[T io.Closer](ctx context.Context, hook, fallback func(context.Context, string, string) (T, error), network, address string) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if hook == nil {
+		hook = fallback
+	}
+	v, err := hook(ctx, network, address)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if any(v) != nil {
+			v.Close()
+		}
+		return zero, err
+	}
+	if any(v) == nil {
+		return zero, errors.New("transport returned nil")
+	}
+	return v, nil
 }

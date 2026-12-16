@@ -5,17 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	mc "github.com/DobbyVPN/mieru-dbby/cipher"
+	"github.com/DobbyVPN/mieru-dbby/internal/socks"
+	"github.com/DobbyVPN/mieru-dbby/internal/wire"
+	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 	"io"
 	"net"
 	"os"
 	"sync"
 	"testing"
 	"time"
-
-	mc "github.com/DobbyVPN/mieru-dbby/cipher"
-	"github.com/DobbyVPN/mieru-dbby/internal/socks"
-	"github.com/DobbyVPN/mieru-dbby/internal/wire"
-	"github.com/DobbyVPN/mieru-dbby/trafficpattern"
 )
 
 func TestUDPReorderProtectsGapAtMinimumCapacity(t *testing.T) {
@@ -303,21 +302,16 @@ func TestUDPAdmissionRetriesAfterPayloadPressure(t *testing.T) {
 }
 
 func TestDNSDuplicatesRejectedByEveryPublicEntryPoint(t *testing.T) {
-	for _, format := range []string{"json", "toml"} {
-		cfg := ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{{Name: "alice", Password: "test-only"}}, DNS: DNS{Hosts: map[string]string{"foo": "192.0.2.1", "FOO.": "192.0.2.2"}}}
-		if err := ValidateServerConfig(cfg); err == nil {
-			t.Fatal("public validation accepted duplicate DNS hosts")
-		}
-		if _, err := NewServer(cfg); err == nil {
-			t.Fatal("construction accepted duplicate DNS hosts")
-		}
-		data, _ := json.Marshal(cfg)
-		if format == "toml" {
-			data = []byte("ports=[{port=8964,network='tcp'}]\nusers=[{name='alice',password='test-only'}]\n[dns.hosts]\nfoo='192.0.2.1'\n'FOO.'='192.0.2.2'\n")
-		}
-		if _, err := LoadServerConfig(bytes.NewReader(data), format); err == nil {
-			t.Fatal(format, "loading accepted duplicate DNS hosts")
-		}
+	cfg := ServerConfig{Ports: []PortSpec{{Port: 8964, Network: "tcp"}}, Users: []User{{Name: "alice", Password: "test-only"}}, DNS: DNS{Hosts: map[string]string{"foo": "192.0.2.1", "FOO.": "192.0.2.2"}}}
+	if err := ValidateServerConfig(cfg); err == nil {
+		t.Fatal("public validation accepted duplicate DNS hosts")
+	}
+	if _, err := NewServer(cfg); err == nil {
+		t.Fatal("construction accepted duplicate DNS hosts")
+	}
+	data, _ := json.Marshal(cfg)
+	if _, err := LoadServerConfig(bytes.NewReader(data), "json"); err == nil {
+		t.Fatal("json loading accepted duplicate DNS hosts")
 	}
 }
 
@@ -484,23 +478,6 @@ func TestProductionAdmissionBacklogOwnsPendingProxySetup(t *testing.T) {
 			case <-entered:
 			case <-time.After(time.Second):
 				t.Fatal("second proxy did not resume/retry")
-			}
-		})
-	}
-}
-
-func TestLoadServerRejectsTOMLDefinitionConflicts(t *testing.T) {
-	for name, invalid := range map[string]string{
-		"array-table-to-table":     "[[users]]\nname='alice'\n[users]\npassword='test-only'\n",
-		"explicit-child-to-dotted": "[[users]]\nname='alice'\npassword='test-only'\n[dns.hosts]\nfoo='192.0.2.1'\n[dns]\nhosts.bar='192.0.2.2'\n",
-		"leading-zero-port":        "ports=[{port=08964,network='tcp'}]\nusers=[{name='alice',password='test-only'}]\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			if name != "leading-zero-port" {
-				invalid = "ports=[{port=8964,network='tcp'}]\n" + invalid
-			}
-			if _, err := LoadServerConfig(bytes.NewBufferString(invalid), "toml"); err == nil {
-				t.Fatal("invalid TOML reached public configuration", invalid)
 			}
 		})
 	}

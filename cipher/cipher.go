@@ -2,14 +2,16 @@
 package cipher
 
 import (
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/pbkdf2"
 	"io"
-	"sync"
 	"time"
 )
 
@@ -70,16 +72,6 @@ func Inc(n Nonce) Nonce {
 	}
 	return n
 }
-func Dec(n Nonce) Nonce {
-	for i := 23; i >= 0; i-- {
-		v := n[i]
-		n[i]--
-		if v != 0 {
-			break
-		}
-	}
-	return n
-}
 func Hint(n *Nonce, user string) {
 	if user == "" {
 		return
@@ -111,44 +103,29 @@ func fresh(r io.Reader, user string, rewrite func([]byte) error) (Nonce, error) 
 	return n, nil
 }
 
-// Allocator checks explicitly supplied nonces in deterministic audits/fixtures.
-// Live UDP traffic uses PacketNonces and does not retain reservation maps.
-type Allocator struct {
-	mu       sync.Mutex
-	used     map[[56]byte]struct{}
-	perKey   map[Key]int
-	Capacity int
+func Derive(h Key, slot int64) Key {
+	s := Salt(slot)
+	var k Key
+	copy(k[:], pbkdf2.Key(h[:], s[:], 64, 32, sha256.New))
+	return k
 }
+func New(key []byte) (cipher.AEAD, error) { return chacha20poly1305.NewX(key) }
 
-func (a *Allocator) Reserve(k Key, n Nonce, payload, legacy bool) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.used == nil {
-		a.used = make(map[[56]byte]struct{})
-		a.perKey = make(map[Key]int)
-	}
-	cap := a.Capacity
-	if cap == 0 {
-		cap = 1 << 20
-	}
-	ns := []Nonce{n}
-	if payload && !legacy {
-		ns = append(ns, Inc(n))
-	}
-	if len(a.used)+len(ns) > cap || a.perKey[k]+len(ns) > 1<<18 {
-		return ErrNonceReuse
-	}
-	ids := make([][56]byte, len(ns))
-	for i, v := range ns {
-		copy(ids[i][:32], k[:])
-		copy(ids[i][32:], v[:])
-		if _, ok := a.used[ids[i]]; ok {
-			return ErrNonceReuse
+// OpenImplicit commits a candidate counter only after authentication. Array
+// values own every carry byte and cannot alias input or returned plaintext.
+func OpenImplicit(a cipher.AEAD, nonce *Nonce, initialized *bool, input []byte) ([]byte, error) {
+	n := Inc(*nonce)
+	if !*initialized {
+		if len(input) < 24 {
+			return nil, errors.New("short explicit nonce")
 		}
+		copy(n[:], input[:24])
+		input = input[24:]
 	}
-	for _, id := range ids {
-		a.used[id] = struct{}{}
+	out, e := a.Open(nil, n[:], input, nil)
+	if e != nil {
+		return nil, e
 	}
-	a.perKey[k] += len(ids)
-	return nil
+	*nonce, *initialized = n, true
+	return out, nil
 }

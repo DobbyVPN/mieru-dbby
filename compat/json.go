@@ -6,12 +6,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"github.com/DobbyVPN/mieru-dbby/internal/configio"
-	"github.com/DobbyVPN/mieru-dbby/model"
-	"reflect"
+	"io"
 	"strconv"
-	"strings"
 	"time"
+
+	"github.com/DobbyVPN/mieru-dbby/model"
 )
 
 const maxInput = 1 << 20
@@ -22,67 +21,13 @@ func strict(data []byte, out any) error {
 	if len(data) > maxInput {
 		return errInput
 	}
-	v, e := configio.JSON(data)
-	if e != nil {
-		return e
-	}
-	if e = exactKeys(v, reflect.TypeOf(out).Elem()); e != nil {
-		return e
-	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if e := d.Decode(out); e != nil {
 		return errors.New("invalid or unknown compatibility field")
 	}
-	return nil
-}
-
-// RawMessage sections are validated against their explicit schema by their
-// own decoder. Map keys (such as DNS hostnames) are data, not schema fields.
-func exactKeys(v any, t reflect.Type) error {
-	if t == reflect.TypeOf(json.RawMessage{}) || v == nil {
-		return nil
-	}
-	if t.Kind() == reflect.Pointer {
-		return exactKeys(v, t.Elem())
-	}
-	switch t.Kind() {
-	case reflect.Struct:
-		fields := map[string]reflect.Type{}
-		for i := 0; i < t.NumField(); i++ {
-			f := t.Field(i)
-			key := strings.Split(f.Tag.Get("json"), ",")[0]
-			if key != "" && key != "-" {
-				fields[key] = f.Type
-			}
-		}
-		if m, ok := v.(map[string]any); ok {
-			for k, x := range m {
-				ft, ok := fields[k]
-				if !ok {
-					return errors.New("unknown compatibility field: " + k)
-				}
-				if e := exactKeys(x, ft); e != nil {
-					return e
-				}
-			}
-		}
-	case reflect.Slice:
-		if a, ok := v.([]any); ok {
-			for _, x := range a {
-				if e := exactKeys(x, t.Elem()); e != nil {
-					return e
-				}
-			}
-		}
-	case reflect.Map:
-		if m, ok := v.(map[string]any); ok {
-			for _, x := range m {
-				if e := exactKeys(x, t.Elem()); e != nil {
-					return e
-				}
-			}
-		}
+	if _, e := d.Token(); e != io.EOF {
+		return errInput
 	}
 	return nil
 }
@@ -197,33 +142,15 @@ func FromUpstreamClientJSONProfile(data []byte, name string) (model.ClientConfig
 			return model.ClientConfig{}, errors.New("empty or duplicate profile name")
 		}
 		seen[p.ProfileName] = true
-		if len(p.Dialer) > 0 {
-			return model.ClientConfig{}, errors.New("dialer is unsupported; supply Transport hooks")
-		}
-		if _, e := patternJSON(p.TrafficPattern); e != nil {
-			return model.ClientConfig{}, e
-		}
-		if _, e := enum(p.HandshakeMode, handshakes); e != nil {
-			return model.ClientConfig{}, e
-		}
-		if p.Multiplexing != nil {
-			if _, e := enum(p.Multiplexing.Level, multiplexing); e != nil {
-				return model.ClientConfig{}, e
-			}
-		}
-		for _, endpoint := range p.Servers {
-			for _, binding := range endpoint.PortBindings {
-				if _, e := enum(binding.Protocol, protocols); e != nil {
-					return model.ClientConfig{}, e
-				}
-			}
-		}
 		if p.ProfileName == name {
 			selected = p
 		}
 	}
 	if selected == nil {
 		return model.ClientConfig{}, errors.New("active profile does not exist")
+	}
+	if len(selected.Dialer) > 0 {
+		return model.ClientConfig{}, errors.New("dialer is unsupported; supply Transport hooks")
 	}
 	return normalizeProfile(*selected)
 }
