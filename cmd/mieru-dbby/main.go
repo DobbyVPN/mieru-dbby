@@ -241,7 +241,14 @@ func writeReady(path string, data []byte) (func(), error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = os.Rename(name, path); e != nil {
+	for range 25 {
+		e = os.Rename(name, path)
+		if e == nil || !errors.Is(e, os.ErrPermission) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if e != nil {
 		return nil, e
 	}
 	cleanupTmp = false

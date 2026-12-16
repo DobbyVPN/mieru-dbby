@@ -184,7 +184,7 @@ func TestReadyAtomicCompetingPublishers(t *testing.T) {
 			default:
 			}
 			b, err := os.ReadFile(path)
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || (runtime.GOOS == "windows" && err != nil) {
 				continue
 			}
 			if err != nil {
