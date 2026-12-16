@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	mieru "github.com/DobbyVPN/mieru-dbby"
 	"github.com/DobbyVPN/mieru-dbby/internal/lifecycle"
 	"github.com/DobbyVPN/mieru-dbby/internal/socks"
@@ -24,6 +25,11 @@ type Options struct {
 	Username       string          `json:"username" toml:"username"`
 	Password       string          `json:"password" toml:"password"`
 	Transport      mieru.Transport `json:"-" toml:"-"`
+	// MaxConnections limits concurrent local connections; zero defaults to 256.
+	MaxConnections int `json:"maxConnections,omitempty" toml:"maxConnections,omitempty"`
+	// OnError runs asynchronously and may be called concurrently, including after
+	// Close returns. A callback may call Bridge methods, including Close.
+	OnError func(op string, err error) `json:"-" toml:"-"`
 }
 type Bridge struct {
 	ctx            context.Context
@@ -39,6 +45,7 @@ type Bridge struct {
 	once           sync.Once
 	watchDone      chan struct{}
 	runtimeErr     error
+	errSem         chan struct{}
 }
 
 func New(ctx context.Context, c *mieru.Client, o Options) (*Bridge, error) {
@@ -47,6 +54,12 @@ func New(ctx context.Context, c *mieru.Client, o Options) (*Bridge, error) {
 	}
 	if c == nil {
 		return nil, errors.New("client is required")
+	}
+	if o.MaxConnections < 0 || o.MaxConnections > 4096 {
+		return nil, errors.New("maxConnections must be between 0 and 4096")
+	}
+	if o.MaxConnections == 0 {
+		o.MaxConnections = 256
 	}
 	if o.ListenAddress == "" {
 		o.ListenAddress = "127.0.0.1:0"
@@ -78,7 +91,7 @@ func New(ctx context.Context, c *mieru.Client, o Options) (*Bridge, error) {
 		return nil, e
 	}
 	life, cancel := context.WithCancel(ctx)
-	b := &Bridge{ctx: life, cancel: cancel, client: c, opts: o, listener: l, conns: map[net.Conn]bool{}, ready: make(chan struct{}), done: make(chan struct{}), watchDone: make(chan struct{})}
+	b := &Bridge{ctx: life, cancel: cancel, client: c, opts: o, listener: l, conns: map[net.Conn]bool{}, ready: make(chan struct{}), done: make(chan struct{}), watchDone: make(chan struct{}), errSem: make(chan struct{}, 8)}
 	go func() {
 		defer close(b.watchDone)
 		<-life.Done()
@@ -176,6 +189,23 @@ func (b *Bridge) Wait() error {
 	defer b.mu.Unlock()
 	return b.runtimeErr
 }
+
+func (b *Bridge) reportError(op string, err error) {
+	if b.opts.OnError == nil || err == nil {
+		return
+	}
+	select {
+	case b.errSem <- struct{}{}:
+	default:
+		return
+	}
+	// A bridge worker cannot wait for a callback that may itself call Close.
+	go func() {
+		defer func() { <-b.errSem }()
+		b.opts.OnError(op, err)
+	}()
+}
+
 func (b *Bridge) serve() {
 	defer b.wg.Done()
 	for {
@@ -190,9 +220,15 @@ func (b *Bridge) serve() {
 			return
 		}
 		b.mu.Lock()
-		if b.closed || len(b.conns) >= 256 {
+		if b.closed {
 			b.mu.Unlock()
 			c.Close()
+			return
+		}
+		if len(b.conns) >= b.opts.MaxConnections {
+			b.mu.Unlock()
+			c.Close()
+			b.reportError("accept", fmt.Errorf("local SOCKS connection limit of %d reached: %w", b.opts.MaxConnections, mieru.ErrCapacity))
 			continue
 		}
 		b.conns[c] = true
@@ -290,6 +326,9 @@ func (b *Bridge) handle(c net.Conn) {
 	case 1:
 		out, e := b.client.Dial(ctx, "tcp", dst.String())
 		if e != nil {
+			if b.ctx.Err() == nil {
+				b.reportError("dial", e)
+			}
 			_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
 			return
 		}
@@ -356,12 +395,18 @@ func (b *Bridge) associate(ctx context.Context, c net.Conn) {
 	remote, e := b.client.ListenPacketWithOptions(hctx, mieru.PacketOptions{AllowDomainAddresses: true})
 	hcancel()
 	if e != nil {
+		if b.ctx.Err() == nil {
+			b.reportError("udp_associate", e)
+		}
 		_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
 		return
 	}
 	defer remote.Close()
 	relay, e := lifecycle.OpenTransport(ctx, b.opts.Transport.PacketListen, (&net.ListenConfig{}).ListenPacket, "udp", "127.0.0.1:0")
 	if e != nil {
+		if b.ctx.Err() == nil {
+			b.reportError("udp_relay", e)
+		}
 		_ = reply(c, 4, mieru.Addr{Host: "0.0.0.0"})
 		return
 	}
