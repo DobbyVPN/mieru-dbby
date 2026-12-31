@@ -14,8 +14,10 @@ import (
 	"math"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -124,6 +126,7 @@ type underlay struct {
 	created, last            time.Time
 	clock                    func() time.Time
 	disabledAt               time.Time
+	disableReason            string // empty preserves the normal idle retirement interval
 	sentBytes, receivedBytes atomic.Uint64
 	mu                       sync.Mutex
 	writeMu                  frameMutex
@@ -172,7 +175,16 @@ func (u *underlay) remove(s *session) {
 		}
 	}
 	u.last = time.Now()
+	remaining, reason := len(u.sessions), u.disableReason
 	u.mu.Unlock()
+	if u.server == nil && u.udp {
+		if observer, ok := u.pc.(interface{ UDPPathSessionEnded(string, int, error) }); ok {
+			s.mu.Lock()
+			err := s.err
+			s.mu.Unlock()
+			observer.UDPPathSessionEnded(reason, remaining, err)
+		}
+	}
 }
 
 // pruneClosedSessions runs under mu. Closures are ordered by the monotonic clock.
@@ -347,6 +359,14 @@ func (u *underlay) sendRaw(s *session, peer net.Addr, key mc.Key, aead cipher.AE
 			s.mu.Unlock()
 		}
 		nbytes, e := u.pc.WriteTo(v, peer)
+		if e != nil && u.server == nil && lostUDPPath(e) {
+			u.mu.Lock()
+			if u.disabledAt.IsZero() {
+				u.disabledAt = time.Now()
+				u.disableReason = "network_unreachable"
+			}
+			u.mu.Unlock()
+		}
 		u.sentBytes.Add(uint64(nbytes))
 		if e == nil && nbytes != len(v) {
 			e = io.ErrShortWrite
@@ -874,4 +894,11 @@ func (u *underlay) nextReadDeadline() time.Time {
 		return last.Add(u.server.cfg.TCPIdleTimeout)
 	}
 	return time.Now().Add(u.readTimeout())
+}
+
+// On Windows a UDP write returns WSAENETUNREACH, not Go's synthetic errno.
+// Peer errors, timeouts and congestion are not evidence of a lost network.
+func lostUDPPath(err error) bool {
+	const wsaNetUnreachable syscall.Errno = 10051
+	return errors.Is(err, syscall.ENETUNREACH) || (runtime.GOOS == "windows" && errors.Is(err, wsaNetUnreachable))
 }

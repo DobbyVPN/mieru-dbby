@@ -25,6 +25,7 @@ type binding struct {
 const maxUpstreamIPs = 1024
 
 type Client struct {
+	pathVersion uint64
 	cfg         ClientConfig
 	pattern     trafficpattern.Pattern
 	r           *resources
@@ -130,7 +131,7 @@ retry:
 	for _, u := range c.underlays {
 		u.mu.Lock()
 		ok := !u.closed && u.disabledAt.IsZero() && u.sentBytes.Load() < uint64(512<<20)<<f && u.receivedBytes.Load() < uint64(512<<20)<<f && (!u.udp || time.Since(u.created) < 60*time.Second)
-		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && u.disabledAt.IsZero()
+		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && (u.disabledAt.IsZero() || u.disableReason != "")
 		if retire {
 			u.closed = true
 		}
@@ -194,12 +195,14 @@ retry:
 			c.mu.Unlock()
 			return nil, ErrCapacity
 		}
+		version := c.pathVersion
 		c.pending++
 		c.workers.Add(1)
 		c.mu.Unlock()
 		u, e = c.connect(ctx)
 		c.mu.Lock()
-		rejected := e != nil || c.closed || c.draining
+		stale := e == nil && u.udp && version != c.pathVersion
+		rejected := e != nil || c.closed || c.draining || stale
 		if rejected {
 			c.r.sessions.Add(-1)
 			c.mu.Unlock()
@@ -216,6 +219,9 @@ retry:
 		c.workers.Done()
 		if rejected {
 			c.mu.Unlock()
+			if stale {
+				goto retry
+			}
 			if e != nil {
 				return nil, e
 			}
@@ -233,6 +239,13 @@ retry:
 	}
 	var id uint32
 	u.mu.Lock()
+	// A concurrent write may have failed after the eligibility scan.
+	if !u.disabledAt.IsZero() {
+		u.mu.Unlock()
+		c.r.sessions.Add(-1)
+		c.mu.Unlock()
+		goto retry
+	}
 	for {
 		var b [4]byte
 		if _, e = io.ReadFull(rand.Reader, b[:]); e != nil {
@@ -667,7 +680,7 @@ func (c *Client) retireIdle(interval time.Duration) {
 	keep := c.underlays[:0]
 	for _, u := range c.underlays {
 		u.mu.Lock()
-		retire := u.closed
+		retire := u.closed || (u.disableReason != "" && len(u.sessions) == 0)
 		if !retire && len(u.sessions) == 0 && time.Since(u.last) >= interval {
 			if u.disabledAt.IsZero() {
 				u.disabledAt = time.Now()
