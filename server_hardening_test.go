@@ -54,8 +54,19 @@ func hardeningServer(t *testing.T, cfg ServerConfig) *Server {
 
 type authDeadlineConn struct {
 	net.Conn
-	mu        sync.Mutex
-	deadlines []time.Time
+	mu          sync.Mutex
+	deadlines   []time.Time
+	readBytes   int
+	readTimeout bool
+}
+
+func (c *authDeadlineConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.mu.Lock()
+	c.readBytes += n
+	c.readTimeout = errors.Is(err, os.ErrDeadlineExceeded)
+	c.mu.Unlock()
+	return n, err
 }
 
 func (c *authDeadlineConn) SetReadDeadline(d time.Time) error {
@@ -107,25 +118,24 @@ func TestAbsoluteTCPAuthenticationDeadline(t *testing.T) {
 					t.Fatal(e)
 				}
 			}
-			stopped := make(chan struct{})
-			if kind == "trickling-header" {
-				go func() {
-					defer close(stopped)
-					for i := 0; i < 20; i++ {
-						if _, e := c.Write([]byte{0}); e != nil {
-							return
-						}
-						time.Sleep(10 * time.Millisecond)
-					}
-				}()
-			} else {
-				close(stopped)
+			// Start the client budget before the trickle. Sending at the 80 ms
+			// cutoff races server close and can provoke a TCP reset on macOS.
+			// Keep all 20 partial writes within the original socket budget.
+			if err := c.SetReadDeadline(time.Now().Add(400 * time.Millisecond)); err != nil {
+				t.Fatal(err)
 			}
-			c.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+			if kind == "trickling-header" {
+				first := time.Now()
+				for i := 0; i < 20; i++ {
+					time.Sleep(time.Until(first.Add(time.Duration(i) * 3 * time.Millisecond)))
+					if _, err := c.Write([]byte{0}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			if _, e = c.Read(make([]byte, 1)); !errors.Is(e, io.EOF) {
 				t.Fatalf("authentication deadline did not close socket: %v", e)
 			}
-			<-stopped
 			hardeningWait(t, func() bool {
 				s.mu.Lock()
 				defer s.mu.Unlock()
@@ -133,6 +143,10 @@ func TestAbsoluteTCPAuthenticationDeadline(t *testing.T) {
 			})
 			wrapped.mu.Lock()
 			defer wrapped.mu.Unlock()
+			want := map[string]int{"silent": 0, "partial-header": 31, "trickling-header": 20}[kind]
+			if !wrapped.readTimeout || wrapped.readBytes != want {
+				t.Fatalf("server read bytes=%d want=%d timeout=%t", wrapped.readBytes, want, wrapped.readTimeout)
+			}
 			if len(wrapped.deadlines) != 1 || wrapped.deadlines[0].Before(start.Add(tcpAuthTimeout-time.Second)) || wrapped.deadlines[0].After(time.Now().Add(tcpAuthTimeout)) {
 				t.Fatalf("absolute deadline was rearmed or absent: %v", wrapped.deadlines)
 			}
